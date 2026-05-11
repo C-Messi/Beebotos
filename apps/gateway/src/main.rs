@@ -1278,42 +1278,58 @@ async fn main() -> anyhow::Result<()> {
                     let state_clone = app_state.clone();
                     let workflow_id = def.id.clone();
                     let sched_str = schedule.clone();
-                    let tz_str = timezone.clone().unwrap_or_else(|| "UTC".to_string());
+                    let tz_str = timezone.clone().unwrap_or_else(|| {
+                        services::cron_job_service::DEFAULT_CRON_TIMEZONE.to_string()
+                    });
+                    let parsed_tz = match tz_str.parse::<chrono_tz::Tz>() {
+                        Ok(tz) => tz,
+                        Err(e) => {
+                            warn!(
+                                "Invalid cron timezone for workflow {}: {} ({})",
+                                workflow_id, tz_str, e
+                            );
+                            continue;
+                        }
+                    };
                     let sched_for_job = sched_str.clone();
                     let tz_for_job = tz_str.clone();
                     let wf_id_for_job = workflow_id.clone();
-                    let job = tokio_cron_scheduler::Job::new_async(&sched_str, move |_uuid, _l| {
-                        let state = state_clone.clone();
-                        let wf_id = wf_id_for_job.clone();
-                        let sched = sched_for_job.clone();
-                        let tz = tz_for_job.clone();
-                        let fired_at = chrono::Utc::now().to_rfc3339();
-                        Box::pin(async move {
-                            let trigger_context = serde_json::json!({
-                                "trigger_type": "cron",
-                                "schedule": sched,
-                                "timezone": tz,
-                                "fired_at": fired_at
-                            });
-                            match handlers::http::workflows::execute_workflow_internal(
-                                &state,
-                                &wf_id,
-                                trigger_context,
-                            )
-                            .await
-                            {
-                                Ok(instance) => {
-                                    info!(
-                                        "✅ Cron workflow {} completed with status: {}",
-                                        wf_id, instance.status
-                                    );
+                    let job = tokio_cron_scheduler::Job::new_async_tz(
+                        &sched_str,
+                        parsed_tz,
+                        move |_uuid, _l| {
+                            let state = state_clone.clone();
+                            let wf_id = wf_id_for_job.clone();
+                            let sched = sched_for_job.clone();
+                            let tz = tz_for_job.clone();
+                            let fired_at = chrono::Utc::now().to_rfc3339();
+                            Box::pin(async move {
+                                let trigger_context = serde_json::json!({
+                                    "trigger_type": "cron",
+                                    "schedule": sched,
+                                    "timezone": tz,
+                                    "fired_at": fired_at
+                                });
+                                match handlers::http::workflows::execute_workflow_internal(
+                                    &state,
+                                    &wf_id,
+                                    trigger_context,
+                                )
+                                .await
+                                {
+                                    Ok(instance) => {
+                                        info!(
+                                            "✅ Cron workflow {} completed with status: {}",
+                                            wf_id, instance.status
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!("❌ Cron workflow {} failed: {}", wf_id, e);
+                                    }
                                 }
-                                Err(e) => {
-                                    warn!("❌ Cron workflow {} failed: {}", wf_id, e);
-                                }
-                            }
-                        })
-                    });
+                            })
+                        },
+                    );
                     match job {
                         Ok(j) => {
                             let job_uuid = j.guid();

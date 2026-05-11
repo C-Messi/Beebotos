@@ -284,100 +284,106 @@ async fn register_job_with_scheduler(
     let state_clone = state.clone();
     let job_clone = job.clone();
 
-    let ts_job = tokio_cron_scheduler::Job::new_async(&schedule_str, move |_uuid, _l| {
-        let state = state_clone.clone();
-        let job = job_clone.clone();
-        Box::pin(async move {
-            let svc = state.cron_job_service.as_ref();
-            if svc.is_none() {
-                return;
-            }
-            let svc = svc.unwrap();
+    let timezone = job
+        .timezone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| GatewayError::bad_request(format!("Invalid timezone '{}'", job.timezone)))?;
 
-            // 🆕 FIX (P0): Re-read latest run_count from DB before checking max_runs
-            // The closure captures a snapshot of run_count at registration time.
-            let refreshed_job = match svc.get_job(&job.id).await {
-                Ok(j) => j,
-                Err(e) => {
-                    warn!(
-                        "Failed to refresh job {} state before execution: {}",
-                        job.id, e
-                    );
+    let ts_job =
+        tokio_cron_scheduler::Job::new_async_tz(&schedule_str, timezone, move |_uuid, _l| {
+            let state = state_clone.clone();
+            let job = job_clone.clone();
+            Box::pin(async move {
+                let svc = state.cron_job_service.as_ref();
+                if svc.is_none() {
                     return;
                 }
-            };
+                let svc = svc.unwrap();
 
-            // 🆕 FIX (P0): Check max_runs using latest DB state
-            if let Some(max) = refreshed_job.max_runs {
-                if refreshed_job.run_count >= max {
-                    info!(
-                        "Cron job {} reached max runs ({} / {}), disabling",
-                        job.id, refreshed_job.run_count, max
-                    );
-                    let _ = svc.disable_job(&job.id).await;
-                    // Remove from scheduler to prevent further triggers
-                    if let Some(old_uuid) = svc.get_scheduler_uuid(&job.id).await {
-                        if let Some(scheduler) = state.workflow_cron_scheduler.as_ref() {
-                            let _ = scheduler.remove(&old_uuid).await;
-                        }
-                        let _ = svc.remove_scheduler_uuid(&job.id).await;
+                // 🆕 FIX (P0): Re-read latest run_count from DB before checking max_runs
+                // The closure captures a snapshot of run_count at registration time.
+                let refreshed_job = match svc.get_job(&job.id).await {
+                    Ok(j) => j,
+                    Err(e) => {
+                        warn!(
+                            "Failed to refresh job {} state before execution: {}",
+                            job.id, e
+                        );
+                        return;
                     }
-                    return;
-                }
-            }
+                };
 
-            let run_id = match svc.record_run_start(&job.id).await {
-                Ok(id) => id,
-                Err(e) => {
-                    warn!("Failed to record run start for job {}: {}", job.id, e);
-                    return;
-                }
-            };
-
-            let result = execute_cron_job(&state, &job).await;
-            match result {
-                Ok(output) => {
-                    let _ = svc
-                        .record_run_complete(&run_id, "success", &output, "")
-                        .await;
-                    info!("Cron job {} executed successfully", job.id);
-                }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    let _ = svc
-                        .record_run_complete(&run_id, "failed", "", &err_str)
-                        .await;
-                    warn!("Cron job {} failed: {}", job.id, err_str);
-
-                    // Exponential backoff retry (max 3 retries within 24h)
-                    let fail_count = match svc.get_recent_failure_count(&job.id).await {
-                        Ok(n) => n,
-                        Err(_) => 0,
-                    };
-                    if fail_count < 3 {
-                        let retry_num = fail_count; // 0-based after this run
-                        if let Err(sched_err) = svc.schedule_retry(&job.id, retry_num).await {
-                            warn!(
-                                "Failed to schedule retry for cron job {}: {}",
-                                job.id, sched_err
-                            );
-                        } else {
-                            info!(
-                                "Scheduled retry {} for cron job {} (backoff: {} min)",
-                                retry_num + 1,
-                                job.id,
-                                (2i64.pow(retry_num.min(5) as u32)).min(60)
-                            );
-                        }
-                    } else {
-                        warn!("Cron job {} reached max retries (3), disabling", job.id);
+                // 🆕 FIX (P0): Check max_runs using latest DB state
+                if let Some(max) = refreshed_job.max_runs {
+                    if refreshed_job.run_count >= max {
+                        info!(
+                            "Cron job {} reached max runs ({} / {}), disabling",
+                            job.id, refreshed_job.run_count, max
+                        );
                         let _ = svc.disable_job(&job.id).await;
+                        // Remove from scheduler to prevent further triggers
+                        if let Some(old_uuid) = svc.get_scheduler_uuid(&job.id).await {
+                            if let Some(scheduler) = state.workflow_cron_scheduler.as_ref() {
+                                let _ = scheduler.remove(&old_uuid).await;
+                            }
+                            let _ = svc.remove_scheduler_uuid(&job.id).await;
+                        }
+                        return;
                     }
                 }
-            }
+
+                let run_id = match svc.record_run_start(&job.id).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        warn!("Failed to record run start for job {}: {}", job.id, e);
+                        return;
+                    }
+                };
+
+                let result = execute_cron_job(&state, &job).await;
+                match result {
+                    Ok(output) => {
+                        let _ = svc
+                            .record_run_complete(&run_id, "success", &output, "")
+                            .await;
+                        info!("Cron job {} executed successfully", job.id);
+                    }
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        let _ = svc
+                            .record_run_complete(&run_id, "failed", "", &err_str)
+                            .await;
+                        warn!("Cron job {} failed: {}", job.id, err_str);
+
+                        // Exponential backoff retry (max 3 retries within 24h)
+                        let fail_count = match svc.get_recent_failure_count(&job.id).await {
+                            Ok(n) => n,
+                            Err(_) => 0,
+                        };
+                        if fail_count < 3 {
+                            let retry_num = fail_count; // 0-based after this run
+                            if let Err(sched_err) = svc.schedule_retry(&job.id, retry_num).await {
+                                warn!(
+                                    "Failed to schedule retry for cron job {}: {}",
+                                    job.id, sched_err
+                                );
+                            } else {
+                                info!(
+                                    "Scheduled retry {} for cron job {} (backoff: {} min)",
+                                    retry_num + 1,
+                                    job.id,
+                                    (2i64.pow(retry_num.min(5) as u32)).min(60)
+                                );
+                            }
+                        } else {
+                            warn!("Cron job {} reached max retries (3), disabling", job.id);
+                            let _ = svc.disable_job(&job.id).await;
+                        }
+                    }
+                }
+            })
         })
-    })
-    .map_err(|e| GatewayError::internal(format!("Failed to create cron job: {}", e)))?;
+        .map_err(|e| GatewayError::internal(format!("Failed to create cron job: {}", e)))?;
 
     let job_uuid = ts_job.guid();
     scheduler.add(ts_job).await.map_err(|e| {

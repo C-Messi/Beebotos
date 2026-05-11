@@ -61,7 +61,7 @@ impl TriggerEngine {
                         "Registered cron trigger for workflow {}: {} ({})",
                         def.id,
                         schedule,
-                        timezone.as_deref().unwrap_or("UTC")
+                        timezone.as_deref().unwrap_or("Asia/Shanghai")
                     );
                 }
                 crate::workflow::definition::TriggerType::Event { source, filter } => {

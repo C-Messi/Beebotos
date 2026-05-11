@@ -329,38 +329,54 @@ pub async fn add_cron_jobs_for_workflow(
             let state_clone = state.clone();
             let wf_id = workflow_id.to_string();
             let sched_str = schedule.clone();
-            let tz_str = timezone.clone().unwrap_or_else(|| "UTC".to_string());
+            let tz_str = timezone.clone().unwrap_or_else(|| {
+                crate::services::cron_job_service::DEFAULT_CRON_TIMEZONE.to_string()
+            });
+            let parsed_tz = match tz_str.parse::<chrono_tz::Tz>() {
+                Ok(tz) => tz,
+                Err(e) => {
+                    warn!(
+                        "Invalid cron timezone for workflow {}: {} ({})",
+                        workflow_id, tz_str, e
+                    );
+                    continue;
+                }
+            };
             let fired_at = chrono::Utc::now().to_rfc3339();
             // Clone for logging after the closure moves the originals
             let log_sched = sched_str.clone();
             let log_tz = tz_str.clone();
 
-            let job = tokio_cron_scheduler::Job::new_async(sched_str.clone(), move |_uuid, _l| {
-                let state = state_clone.clone();
-                let wf_id = wf_id.clone();
-                let sched = sched_str.clone();
-                let tz = tz_str.clone();
-                let fired_at = fired_at.clone();
-                Box::pin(async move {
-                    let trigger_context = serde_json::json!({
-                        "trigger_type": "cron",
-                        "schedule": sched,
-                        "timezone": tz,
-                        "fired_at": fired_at
-                    });
-                    match execute_workflow_internal(&state, &wf_id, trigger_context).await {
-                        Ok(instance) => {
-                            info!(
-                                "✅ Cron workflow {} completed with status: {}",
-                                wf_id, instance.status
-                            );
+            let job = tokio_cron_scheduler::Job::new_async_tz(
+                sched_str.clone(),
+                parsed_tz,
+                move |_uuid, _l| {
+                    let state = state_clone.clone();
+                    let wf_id = wf_id.clone();
+                    let sched = sched_str.clone();
+                    let tz = tz_str.clone();
+                    let fired_at = fired_at.clone();
+                    Box::pin(async move {
+                        let trigger_context = serde_json::json!({
+                            "trigger_type": "cron",
+                            "schedule": sched,
+                            "timezone": tz,
+                            "fired_at": fired_at
+                        });
+                        match execute_workflow_internal(&state, &wf_id, trigger_context).await {
+                            Ok(instance) => {
+                                info!(
+                                    "✅ Cron workflow {} completed with status: {}",
+                                    wf_id, instance.status
+                                );
+                            }
+                            Err(e) => {
+                                warn!("❌ Cron workflow {} failed: {}", wf_id, e);
+                            }
                         }
-                        Err(e) => {
-                            warn!("❌ Cron workflow {} failed: {}", wf_id, e);
-                        }
-                    }
-                })
-            });
+                    })
+                },
+            );
 
             match job {
                 Ok(j) => {
@@ -1570,7 +1586,9 @@ fn to_workflow_response(def: &beebotos_agents::workflow::WorkflowDefinition) -> 
                     format!(
                         "{} (tz: {})",
                         schedule,
-                        timezone.as_deref().unwrap_or("UTC")
+                        timezone
+                            .as_deref()
+                            .unwrap_or(crate::services::cron_job_service::DEFAULT_CRON_TIMEZONE)
                     ),
                 ),
                 beebotos_agents::workflow::TriggerType::Event { source, filter } => (

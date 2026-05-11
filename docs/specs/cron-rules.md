@@ -36,7 +36,7 @@ CREATE TABLE cron_jobs (
     description TEXT DEFAULT '',   -- 任务描述
     schedule_type TEXT NOT NULL,   -- at | every | cron
     schedule_expr TEXT NOT NULL,   -- 调度表达式
-    timezone TEXT DEFAULT 'UTC',   -- 时区
+    timezone TEXT DEFAULT 'Asia/Shanghai',   -- 时区
     prompt TEXT NOT NULL,          -- 执行提示词
     enabled INTEGER DEFAULT 1,     -- 是否启用
     context_mode TEXT DEFAULT 'isolated', -- main | isolated

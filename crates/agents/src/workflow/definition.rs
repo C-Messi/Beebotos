@@ -139,7 +139,7 @@ pub enum TriggerType {
     Cron {
         /// Cron expression (e.g. "0 9 * * *")
         schedule: String,
-        /// Timezone (default UTC)
+        /// Timezone (default Asia/Shanghai)
         timezone: Option<String>,
     },
     /// System event trigger

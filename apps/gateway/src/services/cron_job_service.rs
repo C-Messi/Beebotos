@@ -11,10 +11,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::error::AppError;
+
+pub const DEFAULT_CRON_TIMEZONE: &str = "Asia/Shanghai";
 
 /// Schedule type for cron jobs
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -187,7 +189,7 @@ impl CronJobService {
         let next_run = self.compute_next_run(
             &req.schedule_type,
             &req.schedule_expr,
-            req.timezone.as_deref().unwrap_or("UTC"),
+            req.timezone.as_deref().unwrap_or(DEFAULT_CRON_TIMEZONE),
         );
 
         sqlx::query(
@@ -204,7 +206,7 @@ impl CronJobService {
         .bind(req.description.as_deref().unwrap_or(""))
         .bind(schedule_type_str)
         .bind(&req.schedule_expr)
-        .bind(req.timezone.as_deref().unwrap_or("UTC"))
+        .bind(req.timezone.as_deref().unwrap_or(DEFAULT_CRON_TIMEZONE))
         .bind(&req.prompt)
         .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(context_mode_str)
@@ -237,7 +239,7 @@ impl CronJobService {
         let next_run = self.compute_next_run(
             &req.schedule_type,
             &req.schedule_expr,
-            req.timezone.as_deref().unwrap_or("UTC"),
+            req.timezone.as_deref().unwrap_or(DEFAULT_CRON_TIMEZONE),
         );
 
         let result = sqlx::query(
@@ -254,7 +256,7 @@ impl CronJobService {
         .bind(req.description.as_deref().unwrap_or(""))
         .bind(schedule_type_str)
         .bind(&req.schedule_expr)
-        .bind(req.timezone.as_deref().unwrap_or("UTC"))
+        .bind(req.timezone.as_deref().unwrap_or(DEFAULT_CRON_TIMEZONE))
         .bind(&req.prompt)
         .bind(if req.enabled.unwrap_or(true) { 1 } else { 0 })
         .bind(context_mode_str)

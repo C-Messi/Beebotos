@@ -330,7 +330,7 @@ fn JobForm(
     let timezone = RwSignal::new(
         job.as_ref()
             .map(|j| j.timezone.clone())
-            .unwrap_or_else(|| "UTC".to_string()),
+            .unwrap_or_else(|| "Asia/Shanghai".to_string()),
     );
     let prompt = RwSignal::new(job.as_ref().map(|j| j.prompt.clone()).unwrap_or_default());
     let enabled = RwSignal::new(job.as_ref().map(|j| j.enabled).unwrap_or(true));
@@ -502,7 +502,7 @@ fn JobForm(
                     type="text"
                     prop:value=move || timezone.get()
                     on:input:target=move |ev| timezone.set(ev.target().value())
-                    placeholder="UTC"
+                    placeholder="Asia/Shanghai"
                 />
             </div>
 
