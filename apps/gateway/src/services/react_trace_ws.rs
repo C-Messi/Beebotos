@@ -24,6 +24,8 @@ impl beebotos_agents::ReActTraceSink for WebSocketReActTraceSink {
         &self,
         event: beebotos_agents::ReActTraceEvent,
     ) -> Result<(), beebotos_agents::AgentError> {
+        crate::services::cron_response::record_trace(&event).await;
+
         let payload = json!({
             "type": "react_trace",
             "session_id": event.session_id,
@@ -33,10 +35,11 @@ impl beebotos_agents::ReActTraceSink for WebSocketReActTraceSink {
         self.ws_manager
             .broadcast_to_channel(&self.channel, payload)
             .await
-            .map_err(|e| beebotos_agents::AgentError::Execution(format!(
-                "Failed to broadcast ReAct trace: {}",
-                e
-            )))
+            .map_err(|e| {
+                beebotos_agents::AgentError::Execution(format!(
+                    "Failed to broadcast ReAct trace: {}",
+                    e
+                ))
+            })
     }
 }
-

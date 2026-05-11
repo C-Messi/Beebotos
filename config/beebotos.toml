@@ -50,28 +50,43 @@ level = "info"
 otel_enabled = false
 otel_endpoint = "http://localhost:4317"
 
+[mcp]
+allowed_commands = ["__beebotos_mcp_disabled__"]
+auto_init = true
+enforce_tls = true
+retry_count = 3
+timeout_ms = 60000
+
 [models]
-default_provider = "kimi"
+default_provider = "deepseek"
 fallback_chain = []
 max_tokens = 4096
-react_max_tool_rounds = 20
+agent_task_timeout = 600
+react_max_tool_rounds = 40
 request_timeout = 180
 system_prompt = "You are a helpful assistant."
 
+[models.deepseek]
+api_key = "sk-c9e4eb5422c84beaa0657e7b3c363176"
+base_url = "https://api.deepseek.com"
+model = "deepseek-v4-pro"
+temperature = 1.0
+
+[models.gpt4]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o"
+temperature = 0.7
+
 [models.kimi]
+api_key = "xxxx"
 base_url = "https://api.moonshot.cn/v1"
 model = "kimi-k2.6"
-temperature = 0.6
+temperature = 1.0
 thinking = "disabled"
 
 [models.zhipu]
 base_url = "https://open.bigmodel.cn/api/paas/v4"
 model = "glm-4"
-temperature = 0.7
-
-[models.gpt4]
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o"
 temperature = 0.7
 
 [rate_limit]
@@ -116,55 +131,3 @@ cert_path = "data/certs/server.crt"
 enabled = false
 key_path = "data/certs/server.key"
 mutual_tls = false
-
-# ── MCP (Model Context Protocol) ──
-# Connect to external MCP servers on startup.
-# Each server needs a unique name and a transport configuration.
-#
-# Example: stdio transport (local subprocess)
-# [[mcp.servers]]
-# name = "filesystem"
-# transport = "stdio"
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
-#
-# Example: HTTP transport (remote server)
-# [[mcp.servers]]
-# name = "github"
-# transport = "http"
-# url = "https://api.github.com/mcp"
-# auth_token = "ghp_xxxxxxxxxxxx"
-# use_sse = true
-
-# Alpaca Trading API MCP Server
-# Provides tools for account, trading, watchlists, assets, stock/crypto/options
-# market data, corporate actions, and news.
-# Required credentials are read from the BeeBotOS process environment.
-# Put real values in .env or the service manager, not in this TOML file:
-#   ALPACA_API_KEY=...
-#   ALPACA_SECRET_KEY=...
-#   ALPACA_PAPER_TRADE=true
-# [[mcp.servers]]
-# name = "alpaca"
-# transport = "stdio"
-# command = "/home/huangrui/alpaca-mcp-server/.venv/bin/python"
-# args = ["/home/huangrui/alpaca-mcp-server/scripts/beebotos_mcp_adapter.py"]
-# working_dir = "/home/huangrui/alpaca-mcp-server"
-#
-# [mcp.servers.env]
-# ALPACA_API_KEY = "${ALPACA_API_KEY}"
-# ALPACA_SECRET_KEY = "${ALPACA_SECRET_KEY}"
-# ALPACA_PAPER_TRADE = "${ALPACA_PAPER_TRADE}"
-# ALPACA_TOOLSETS = "${ALPACA_TOOLSETS}"
-
-[mcp]
-auto_init = true
-timeout_ms = 60000  # 🆕 FIX: Increased from 30s to 60s — Alpaca API crypto data queries often exceed 30s during market hours
-retry_count = 3
-# Security: enforce HTTPS for HTTP transport URLs (reject http://)
-enforce_tls = true
-# Security: allowed commands for stdio transport (empty = allow all)
-# Examples: ["npx", "python", "/usr/local/bin/mcp-server"]
-# Alpaca MCP is temporarily disabled; keep a non-empty deny placeholder so
-# stdio MCP command execution is not opened up while no servers are configured.
-allowed_commands = ["__beebotos_mcp_disabled__"]

@@ -220,6 +220,7 @@ pub struct ToolDefinition {
 pub struct ToolAwareResponse {
     pub content: String,
     pub tool_calls: Vec<crate::llm::ToolCall>,
+    pub reasoning_content: Option<String>,
 }
 
 /// LLM call interface for communication manager
@@ -280,6 +281,7 @@ pub trait LLMCallInterface: Send + Sync {
         Ok(ToolAwareResponse {
             content,
             tool_calls: Vec::new(),
+            reasoning_content: None,
         })
     }
 }

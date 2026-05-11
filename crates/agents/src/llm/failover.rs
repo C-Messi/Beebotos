@@ -159,6 +159,7 @@ impl FailoverProvider {
     /// Try to complete request with failover
     async fn try_complete(&self, request: LLMRequest) -> LLMResult<LLMResponse> {
         let provider_count = self.providers.read().await.len();
+        let mut last_error: Option<String> = None;
 
         for index in 0..provider_count {
             // Get provider info
@@ -187,6 +188,7 @@ impl FailoverProvider {
                     return Ok(response);
                 }
                 Ok(Err(e)) => {
+                    last_error = Some(format!("{}: {}", provider_name, e));
                     // 🆕 FIX: Only mark provider unhealthy for transient errors.
                     // Non-transient client errors (4xx like 404 model not found, 401 auth)
                     // should NOT penalize the provider's health score.
@@ -205,6 +207,7 @@ impl FailoverProvider {
                 }
                 Err(_) => {
                     // Timeout - mark failure and continue
+                    last_error = Some(format!("{}: request timed out", provider_name));
                     warn!("Provider {} timed out", provider_name);
                     self.update_provider_health(index, false).await;
                 }
@@ -216,7 +219,9 @@ impl FailoverProvider {
         }
 
         Err(LLMError::Provider(
-            "All providers failed or are unavailable".to_string(),
+            last_error
+                .map(|e| format!("All providers failed or are unavailable. Last error: {}", e))
+                .unwrap_or_else(|| "All providers failed or are unavailable".to_string()),
         ))
     }
 }

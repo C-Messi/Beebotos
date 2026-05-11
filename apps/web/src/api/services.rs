@@ -1158,6 +1158,7 @@ pub struct LlmGlobalConfig {
     pub max_tokens: u32,
     pub system_prompt: String,
     pub request_timeout: u64,
+    pub agent_task_timeout: u64,
     pub providers: Vec<LlmProviderConfig>,
 }
 
@@ -1178,6 +1179,8 @@ pub struct UpdateLlmConfigRequest {
     pub provider: String,
     pub model: String,
     pub temperature: f32,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
     pub set_default: Option<bool>,
 }
 

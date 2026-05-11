@@ -41,13 +41,25 @@ pub async fn reload_config(
 
     if let Some(ref manager) = state.config_manager {
         match manager.reload().await {
-            Ok(_) => Ok((
-                StatusCode::OK,
-                Json(json!({
-                    "message": "Configuration reloaded successfully",
-                    "status": "ok",
-                })),
-            )),
+            Ok(_) => {
+                let active_config = manager.config().await.clone();
+                match state.llm_service.reload_config(active_config).await {
+                    Ok(()) => Ok((
+                        StatusCode::OK,
+                        Json(json!({
+                            "message": "Configuration and LLM provider reloaded successfully",
+                            "status": "ok",
+                        })),
+                    )),
+                    Err(e) => Ok((
+                        StatusCode::OK,
+                        Json(json!({
+                            "message": format!("Configuration reloaded, but LLM provider reload failed: {}", e),
+                            "status": "partial",
+                        })),
+                    )),
+                }
+            }
             Err(e) => Ok((
                 StatusCode::OK,
                 Json(json!({

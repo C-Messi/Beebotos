@@ -673,7 +673,7 @@ impl ConfigWizard {
         );
         println!();
 
-        let providers = vec!["kimi", "openai", "anthropic", "zhipu", "ollama"];
+        let providers = vec!["kimi", "openai", "anthropic", "zhipu", "deepseek", "ollama"];
 
         println!("Available providers:");
         for (i, provider) in providers.iter().enumerate() {
@@ -707,6 +707,7 @@ impl ConfigWizard {
                     "openai" => "gpt-4",
                     "anthropic" => "claude-3-sonnet",
                     "zhipu" => "glm-4",
+                    "deepseek" => "deepseek-v4-flash",
                     "ollama" => "llama2",
                     _ => "default",
                 };
@@ -715,10 +716,11 @@ impl ConfigWizard {
                     Some(self.prompt_string(&format!("{} model name", provider), default_model)?);
 
                 // Base URL for specific providers
-                if provider == &"ollama" || provider == &"kimi" {
+                if provider == &"ollama" || provider == &"kimi" || provider == &"deepseek" {
                     let default_url = match *provider {
                         "ollama" => "http://localhost:11434",
                         "kimi" => "https://api.moonshot.cn",
+                        "deepseek" => "https://api.deepseek.com",
                         _ => "",
                     };
                     provider_config.base_url =

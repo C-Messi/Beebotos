@@ -498,7 +498,10 @@ fn StepLlmModels(state: RwSignal<WizardState>) -> impl IntoView {
                 ("claude-3-sonnet", "https://api.anthropic.com"),
             ),
             ("zhipu", ("glm-4", "https://open.bigmodel.cn/api/paas/v4")),
-            ("deepseek", ("deepseek-chat", "https://api.deepseek.com")),
+            (
+                "deepseek",
+                ("deepseek-v4-flash", "https://api.deepseek.com"),
+            ),
             ("ollama", ("llama2", "http://localhost:11434")),
         ]
         .into_iter()
@@ -566,7 +569,15 @@ fn StepLlmModels(state: RwSignal<WizardState>) -> impl IntoView {
                         min="1"
                         max="50"
                         prop:value=move || state.get().models.react_max_tool_rounds.to_string()
-                        on:change=move |e| state.update(|s| s.models.react_max_tool_rounds = event_target_value(&e).parse::<u32>().unwrap_or(20).clamp(1, 50))
+                        on:change=move |e| state.update(|s| s.models.react_max_tool_rounds = event_target_value(&e).parse::<u32>().unwrap_or(40).clamp(1, 50))
+                    />
+                </div>
+                <div class="form-group">
+                    <label>"Agent Task Timeout (seconds)"</label>
+                    <input
+                        type="number"
+                        prop:value=move || state.get().models.agent_task_timeout.to_string()
+                        on:change=move |e| state.update(|s| s.models.agent_task_timeout = event_target_value(&e).parse().unwrap_or(600))
                     />
                 </div>
             </div>

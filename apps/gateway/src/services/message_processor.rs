@@ -47,6 +47,8 @@ pub struct MessageProcessor {
     clawhub_client: Option<ClawHubClient>,
     /// ReAct/tool trace sink for WebChat-visible gateway-side tool activity
     react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
+    /// Default timeout for agent tasks started from channel messages.
+    default_task_timeout_secs: u64,
 }
 
 impl MessageProcessor {
@@ -62,6 +64,7 @@ impl MessageProcessor {
         >,
         clawhub_client: Option<ClawHubClient>,
         react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
+        default_task_timeout_secs: u64,
     ) -> Self {
         Self {
             deduplicator: Arc::new(MessageDeduplicator::default()),
@@ -75,6 +78,7 @@ impl MessageProcessor {
             workflow_registry,
             clawhub_client,
             react_trace_sink,
+            default_task_timeout_secs,
         }
     }
 
@@ -276,6 +280,9 @@ impl MessageProcessor {
         } else {
             session.id.clone()
         };
+        if let Some(response_id) = message.metadata.get("cron_response_id") {
+            cron_response::bind_session(response_id, &db_session_id).await;
+        }
 
         // 3. 处理多模态内容（下载图片等）
         let (content, images) = self.process_multimodal(&message).await?;
@@ -738,6 +745,9 @@ impl MessageProcessor {
         } else {
             session.id.clone()
         };
+        if let Some(response_id) = message.metadata.get("cron_response_id") {
+            cron_response::bind_session(response_id, &db_session_id).await;
+        }
 
         // 3. 处理多模态内容（下载图片等）
         let (content, images) = self.process_multimodal(&message).await?;
@@ -979,8 +989,8 @@ impl MessageProcessor {
                     if let Some(city) = Self::extract_city_from_weather_query(&content) {
                         if let Some(weather_data) = self
                             .trace_gateway_tool_call(
-                            &db_session_id,
-                            &agent_id,
+                                &db_session_id,
+                                &agent_id,
                                 "fetch_weather_data",
                                 serde_json::json!({
                                     "city": city,
@@ -1001,14 +1011,20 @@ impl MessageProcessor {
         let task = gateway::TaskConfig {
             task_type: "llm_chat".to_string(),
             input: task_input,
-            timeout_secs: 180,
+            timeout_secs: self.default_task_timeout_secs,
             priority: 5,
         };
 
-        // 🟢 P2 FIX: 发送"正在思考..."占位消息，然后后台异步执行 Agent
-        let placeholder = "🤖 正在思考，请稍候...";
-        self.send_reply(platform, channel_id, &message, placeholder)
-            .await?;
+        // 🟢 P2 FIX: 发送"正在思考..."占位消息，然后后台异步执行 Agent。
+        // Cron jobs use a virtual channel and wait on cron_response instead of
+        // relying on an immediate WebChat delivery, so a placeholder delivery
+        // failure must not fail the scheduled run before ReAct can finish.
+        let is_cron_message = message.metadata.contains_key("cron_response_id");
+        if !is_cron_message {
+            let placeholder = "🤖 正在思考，请稍候...";
+            self.send_reply(platform, channel_id, &message, placeholder)
+                .await?;
+        }
 
         // 克隆需要在后台任务中使用的数据
         let processor = Arc::new(MessageProcessor {
@@ -1023,6 +1039,7 @@ impl MessageProcessor {
             workflow_registry: self.workflow_registry.as_ref().map(Arc::clone),
             clawhub_client: self.clawhub_client.clone(),
             react_trace_sink: self.react_trace_sink.as_ref().map(Arc::clone),
+            default_task_timeout_secs: self.default_task_timeout_secs,
         });
         let session_id = session.id.clone();
         let db_session_id_bg = db_session_id.clone();

@@ -25,6 +25,7 @@ use crate::error::GatewayError;
 pub struct ChatTurnResponse {
     pub content: String,
     pub tool_calls: Vec<beebotos_agents::llm::ToolCall>,
+    pub reasoning_content: Option<String>,
 }
 
 /// Metrics for LLM service
@@ -135,11 +136,11 @@ pub struct MetricsSummary {
 /// failover.
 pub struct LlmService {
     /// Configuration
-    config: BeeBotOSConfig,
+    config: RwLock<BeeBotOSConfig>,
     /// Multimodal processor for handling images
     multimodal_processor: MultimodalProcessor,
     /// Failover provider for handling multiple providers
-    failover_provider: Arc<FailoverProvider>,
+    failover_provider: RwLock<Arc<FailoverProvider>>,
     /// Metrics collection
     metrics: Arc<LlmMetrics>,
 }
@@ -154,11 +155,23 @@ impl LlmService {
         let failover_provider = Self::create_failover_provider(&config).await?;
 
         Ok(Self {
-            config,
+            config: RwLock::new(config),
             multimodal_processor: MultimodalProcessor::new(),
-            failover_provider: Arc::new(failover_provider),
+            failover_provider: RwLock::new(Arc::new(failover_provider)),
             metrics: Arc::new(LlmMetrics::default()),
         })
+    }
+
+    /// Replace active LLM configuration and rebuild provider chain.
+    pub async fn reload_config(&self, config: BeeBotOSConfig) -> Result<(), GatewayError> {
+        Self::validate_config(&config)?;
+        let failover_provider = Self::create_failover_provider(&config).await?;
+
+        *self.config.write().await = config;
+        *self.failover_provider.write().await = Arc::new(failover_provider);
+
+        info!("LLM service configuration reloaded and provider chain rebuilt");
+        Ok(())
     }
 
     /// Validate LLM configuration
@@ -442,7 +455,16 @@ impl LlmService {
 
     /// Get API key from environment variable or config file
     fn get_api_key(provider: &str, config: &ModelProviderConfig) -> Option<String> {
-        // First try environment variable
+        // First use the resolved provider config. BeeBotOSConfig::load() already
+        // merges config/beebotos.toml, config/local, and BEE__... env overrides.
+        if let Some(key) = &config.api_key {
+            if !key.is_empty() {
+                return Some(key.clone());
+            }
+        }
+
+        // Then try legacy provider-specific environment variables for backwards
+        // compatibility.
         let env_var_name = format!("{}_API_KEY", provider.to_uppercase());
         if let Ok(key) = std::env::var(&env_var_name) {
             if !key.is_empty() {
@@ -450,24 +472,24 @@ impl LlmService {
             }
         }
 
-        // Then try config file
-        config.api_key.clone().filter(|k| !k.is_empty())
+        None
     }
 
     /// Get base URL for provider
     fn get_base_url(provider: &str, config: &ModelProviderConfig) -> String {
-        // First try environment variable
+        // First use the resolved provider config. This keeps TOML and BEE__...
+        // env behavior consistent.
+        if let Some(url) = &config.base_url {
+            if !url.is_empty() {
+                return url.clone();
+            }
+        }
+
+        // Then try legacy provider-specific environment variable.
         let env_var_name = format!("{}_BASE_URL", provider.to_uppercase());
         if let Ok(url) = std::env::var(&env_var_name) {
             if !url.is_empty() {
                 return url;
-            }
-        }
-
-        // Then try config file
-        if let Some(url) = &config.base_url {
-            if !url.is_empty() {
-                return url.clone();
             }
         }
 
@@ -476,7 +498,7 @@ impl LlmService {
             "kimi" => "https://api.moonshot.cn/v1".to_string(),
             "openai" => "https://api.openai.com/v1".to_string(),
             "zhipu" => "https://open.bigmodel.cn/api/paas/v4".to_string(),
-            "deepseek" => "https://api.deepseek.com/v1".to_string(),
+            "deepseek" => "https://api.deepseek.com".to_string(),
             "ollama" => "http://localhost:11434".to_string(),
             "anthropic" | "claude" => "https://api.anthropic.com/v1".to_string(),
             _ => "https://api.openai.com/v1".to_string(),
@@ -485,18 +507,24 @@ impl LlmService {
 
     /// Get model for provider
     fn get_model(provider: &str, config: &ModelProviderConfig) -> String {
-        // First try environment variable
+        // First use the resolved provider config.
+        if let Some(model) = &config.model {
+            if !model.is_empty() {
+                return model.clone();
+            }
+        }
+
+        // Then try legacy provider-specific environment variables.
         let env_var_name = format!("{}_MODEL", provider.to_uppercase());
         if let Ok(model) = std::env::var(&env_var_name) {
             if !model.is_empty() {
                 return model;
             }
         }
-
-        // Then try config file
-        if let Some(model) = &config.model {
+        let default_model_env_var_name = format!("{}_DEFAULT_MODEL", provider.to_uppercase());
+        if let Ok(model) = std::env::var(&default_model_env_var_name) {
             if !model.is_empty() {
-                return model.clone();
+                return model;
             }
         }
 
@@ -505,7 +533,7 @@ impl LlmService {
             "kimi" => "moonshot-v1-8k".to_string(),
             "openai" => "gpt-4o-mini".to_string(),
             "zhipu" => "glm-4".to_string(),
-            "deepseek" => "deepseek-chat".to_string(),
+            "deepseek" => "deepseek-v4-flash".to_string(),
             "ollama" => "llama2".to_string(),
             "anthropic" | "claude" => "claude-3-sonnet-20240229".to_string(),
             _ => "gpt-4o-mini".to_string(),
@@ -602,10 +630,16 @@ impl LlmService {
     ) -> Result<ChatTurnResponse, GatewayError> {
         let start_time = std::time::Instant::now();
 
+        let config = self.config.read().await.clone();
+        let provider = config.models.default_provider.clone();
+        let default_model = Self::get_default_model_from_config(&config);
+        let default_temperature = Self::get_default_temperature_from_config(&config);
+        let failover_provider = self.failover_provider.read().await.clone();
+
         let mut request_config = RequestConfig {
-            model: model_override.unwrap_or_else(|| self.get_default_model()),
-            temperature: self.get_default_temperature(),
-            max_tokens: max_tokens_override.or(Some(self.config.models.max_tokens)),
+            model: model_override.unwrap_or(default_model),
+            temperature: default_temperature,
+            max_tokens: max_tokens_override.or(Some(config.models.max_tokens)),
             stream: Some(false),
             ..Default::default()
         };
@@ -628,7 +662,11 @@ impl LlmService {
             config: request_config,
         };
 
-        let result = self.failover_provider.complete(request).await;
+        debug!(
+            "LLM chat turn using provider={} model={}",
+            provider, request.config.model
+        );
+        let result = failover_provider.complete(request).await;
         let latency_ms = start_time.elapsed().as_millis() as u64;
 
         match result {
@@ -666,6 +704,7 @@ impl LlmService {
                             return Ok(ChatTurnResponse {
                                 content: choice.message.text_content(),
                                 tool_calls: tool_calls.clone(),
+                                reasoning_content: choice.message.reasoning_content.clone(),
                             });
                         }
                     }
@@ -681,6 +720,7 @@ impl LlmService {
                     return Ok(ChatTurnResponse {
                         content,
                         tool_calls: Vec::new(),
+                        reasoning_content: choice.message.reasoning_content.clone(),
                     });
                 }
 
@@ -750,10 +790,13 @@ impl LlmService {
             LLMMessage::multimodal(Role::User, contents)
         };
 
+        let config = self.config.read().await.clone();
+        let failover_provider = self.failover_provider.read().await.clone();
+
         // Build messages (with or without system prompt)
-        let messages = if include_system_prompt && !self.config.models.system_prompt.is_empty() {
+        let messages = if include_system_prompt && !config.models.system_prompt.is_empty() {
             vec![
-                LLMMessage::system(&self.config.models.system_prompt),
+                LLMMessage::system(&config.models.system_prompt),
                 user_message,
             ]
         } else {
@@ -762,9 +805,9 @@ impl LlmService {
 
         // Build request config
         let request_config = RequestConfig {
-            model: self.get_default_model(),
-            temperature: self.get_default_temperature(),
-            max_tokens: Some(self.config.models.max_tokens),
+            model: Self::get_default_model_from_config(&config),
+            temperature: Self::get_default_temperature_from_config(&config),
+            max_tokens: Some(config.models.max_tokens),
             stream: Some(false),
             ..Default::default()
         };
@@ -775,7 +818,7 @@ impl LlmService {
         };
 
         // Execute request through failover provider
-        let result = self.failover_provider.complete(request).await;
+        let result = failover_provider.complete(request).await;
         let latency_ms = start_time.elapsed().as_millis() as u64;
 
         match result {
@@ -868,21 +911,24 @@ impl LlmService {
             LLMMessage::multimodal(Role::User, contents)
         };
 
+        let config = self.config.read().await.clone();
+        let failover_provider = self.failover_provider.read().await.clone();
+
         // Build messages with system prompt
-        let messages = if self.config.models.system_prompt.is_empty() {
+        let messages = if config.models.system_prompt.is_empty() {
             vec![user_message]
         } else {
             vec![
-                LLMMessage::system(&self.config.models.system_prompt),
+                LLMMessage::system(&config.models.system_prompt),
                 user_message,
             ]
         };
 
         // Build streaming request config
         let request_config = RequestConfig {
-            model: self.get_default_model(),
-            temperature: self.get_default_temperature(),
-            max_tokens: Some(self.config.models.max_tokens),
+            model: Self::get_default_model_from_config(&config),
+            temperature: Self::get_default_temperature_from_config(&config),
+            max_tokens: Some(config.models.max_tokens),
             stream: Some(true),
             ..Default::default()
         };
@@ -893,8 +939,7 @@ impl LlmService {
         };
 
         // Execute streaming request
-        let mut stream_rx = self
-            .failover_provider
+        let mut stream_rx = failover_provider
             .complete_stream(request)
             .await
             .map_err(|e| GatewayError::Internal {
@@ -966,6 +1011,9 @@ impl LlmService {
     /// Health check for LLM service
     pub async fn health_check(&self) -> Result<(), GatewayError> {
         self.failover_provider
+            .read()
+            .await
+            .clone()
             .health_check()
             .await
             .map_err(|e| GatewayError::Internal {
@@ -976,13 +1024,18 @@ impl LlmService {
 
     /// Get provider status
     pub async fn get_provider_status(&self) -> Vec<(String, bool, u32)> {
-        self.failover_provider.get_provider_status().await
+        self.failover_provider
+            .read()
+            .await
+            .clone()
+            .get_provider_status()
+            .await
     }
 
     /// Get default model from config
-    fn get_default_model(&self) -> String {
-        let provider = &self.config.models.default_provider;
-        self.config
+    fn get_default_model_from_config(config: &BeeBotOSConfig) -> String {
+        let provider = &config.models.default_provider;
+        config
             .models
             .providers
             .get(provider)
@@ -991,9 +1044,9 @@ impl LlmService {
     }
 
     /// Get default temperature from config
-    fn get_default_temperature(&self) -> Option<f32> {
-        let provider = &self.config.models.default_provider;
-        self.config
+    fn get_default_temperature_from_config(config: &BeeBotOSConfig) -> Option<f32> {
+        let provider = &config.models.default_provider;
+        config
             .models
             .providers
             .get(provider)
@@ -1041,6 +1094,38 @@ mod tests {
     }
 
     #[test]
+    fn test_config_values_take_precedence_over_legacy_env() {
+        let provider = "precedence_test_provider";
+        std::env::set_var("PRECEDENCE_TEST_PROVIDER_API_KEY", "legacy-env-key");
+        std::env::set_var(
+            "PRECEDENCE_TEST_PROVIDER_BASE_URL",
+            "https://legacy.example.com",
+        );
+        std::env::set_var("PRECEDENCE_TEST_PROVIDER_MODEL", "legacy-model");
+
+        let config = ModelProviderConfig {
+            api_key: Some("config-api-key".to_string()),
+            model: Some("config-model".to_string()),
+            base_url: Some("https://config.example.com".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            LlmService::get_api_key(provider, &config),
+            Some("config-api-key".to_string())
+        );
+        assert_eq!(
+            LlmService::get_base_url(provider, &config),
+            "https://config.example.com"
+        );
+        assert_eq!(LlmService::get_model(provider, &config), "config-model");
+
+        std::env::remove_var("PRECEDENCE_TEST_PROVIDER_API_KEY");
+        std::env::remove_var("PRECEDENCE_TEST_PROVIDER_BASE_URL");
+        std::env::remove_var("PRECEDENCE_TEST_PROVIDER_MODEL");
+    }
+
+    #[test]
     fn test_get_base_url_defaults() {
         let config = ModelProviderConfig::default();
 
@@ -1058,7 +1143,7 @@ mod tests {
         );
         assert_eq!(
             LlmService::get_base_url("deepseek", &config),
-            "https://api.deepseek.com/v1"
+            "https://api.deepseek.com"
         );
     }
 
@@ -1069,6 +1154,10 @@ mod tests {
         assert_eq!(LlmService::get_model("kimi", &config), "moonshot-v1-8k");
         assert_eq!(LlmService::get_model("openai", &config), "gpt-4o-mini");
         assert_eq!(LlmService::get_model("zhipu", &config), "glm-4");
+        assert_eq!(
+            LlmService::get_model("deepseek", &config),
+            "deepseek-v4-flash"
+        );
     }
 
     #[test]

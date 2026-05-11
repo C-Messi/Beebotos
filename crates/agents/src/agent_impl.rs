@@ -1373,11 +1373,20 @@ impl Agent {
         }
     }
 
-    fn assistant_tool_call_message(tool_calls: &[crate::llm::ToolCall]) -> communication::Message {
+    fn assistant_tool_call_message(
+        tool_calls: &[crate::llm::ToolCall],
+        reasoning_content: Option<&str>,
+    ) -> communication::Message {
         let mut metadata = HashMap::new();
         metadata.insert("role".to_string(), "assistant".to_string());
         if let Ok(json) = serde_json::to_string(tool_calls) {
             metadata.insert("tool_calls_json".to_string(), json);
+        }
+        if let Some(reasoning_content) = reasoning_content {
+            metadata.insert(
+                "reasoning_content".to_string(),
+                reasoning_content.to_string(),
+            );
         }
         communication::Message::with_metadata(
             uuid::Uuid::new_v4(),
@@ -3039,16 +3048,17 @@ impl Agent {
                          loop"
                     );
                     let synthetic_tool_id = format!("skill-text-{}", uuid::Uuid::new_v4());
-                    loop_messages.push(Self::assistant_tool_call_message(&[
-                        crate::llm::ToolCall {
+                    loop_messages.push(Self::assistant_tool_call_message(
+                        &[crate::llm::ToolCall {
                             id: synthetic_tool_id.clone(),
                             r#type: "function".to_string(),
                             function: crate::llm::FunctionCall {
                                 name: skill_observation.skill_id,
                                 arguments: skill_observation.arguments,
                             },
-                        },
-                    ]));
+                        }],
+                        None,
+                    ));
                     loop_messages.push(Self::tool_result_message(
                         &synthetic_tool_id,
                         skill_observation.output,
@@ -3075,7 +3085,10 @@ impl Agent {
                 .with_content_preview(format!("{} tool call(s)", turn.tool_calls.len())),
             )
             .await;
-            loop_messages.push(Self::assistant_tool_call_message(&turn.tool_calls));
+            loop_messages.push(Self::assistant_tool_call_message(
+                &turn.tool_calls,
+                turn.reasoning_content.as_deref(),
+            ));
             for tool_call in &turn.tool_calls {
                 self.emit_react_trace(
                     crate::react_trace::ReActTraceEvent::new(
@@ -5694,7 +5707,10 @@ impl Agent {
                     .with_content_preview(format!("{} tool call(s)", turn.tool_calls.len())),
                 )
                 .await;
-                loop_messages.push(Self::assistant_tool_call_message(&turn.tool_calls));
+                loop_messages.push(Self::assistant_tool_call_message(
+                    &turn.tool_calls,
+                    turn.reasoning_content.as_deref(),
+                ));
 
                 for tool_call in &turn.tool_calls {
                     self.emit_react_trace(

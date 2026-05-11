@@ -1254,10 +1254,10 @@ async fn main() -> anyhow::Result<()> {
             app_state.workflow_registry.clone(),
             clawhub_client,
             app_state.ws_manager.as_ref().map(|ws| {
-                Arc::new(crate::services::react_trace_ws::WebSocketReActTraceSink::new(
-                    ws.clone(),
-                )) as Arc<dyn beebotos_agents::ReActTraceSink>
+                Arc::new(crate::services::react_trace_ws::WebSocketReActTraceSink::new(ws.clone()))
+                    as Arc<dyn beebotos_agents::ReActTraceSink>
             }),
+            app_state.config.models.agent_task_timeout,
         )));
     }
     let mut app_state = Arc::new(app_state);
@@ -2932,6 +2932,7 @@ mod tests {
                 default_provider: "kimi".to_string(),
                 fallback_chain: vec!["openai".to_string()],
                 request_timeout: 60,
+                agent_task_timeout: config::default_agent_task_timeout(),
                 cost_optimization: false,
                 max_tokens: 4096,
                 system_prompt: "You are a helpful assistant.".to_string(),

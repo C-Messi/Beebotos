@@ -52,13 +52,13 @@ impl GatewayConfigManager {
 
         info!("Reloading configuration from {:?}...", path);
 
-        // Re-read the TOML file
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|e| ConfigError::Io(e.to_string()))?;
-
-        let new_config: crate::config::BeeBotOSConfig =
-            toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        // Keep hot-reload semantics aligned with startup loading: config file,
+        // optional local override, and BEE__ environment variables.
+        if let Err(e) = tokio::fs::metadata(path).await {
+            return Err(ConfigError::Io(e.to_string()));
+        }
+        let new_config =
+            crate::config::BeeBotOSConfig::load().map_err(|e| ConfigError::Parse(e.to_string()))?;
 
         let mut config = self.config.write().await;
 

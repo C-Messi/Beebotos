@@ -180,7 +180,13 @@ impl LLMCallInterface for LLMClientAdapter {
 
         let result = self
             .client
-            .chat_with_tools_react(&prompt, tool_handlers, max_tool_rounds, max_tokens, tool_choice)
+            .chat_with_tools_react(
+                &prompt,
+                tool_handlers,
+                max_tool_rounds,
+                max_tokens,
+                tool_choice,
+            )
             .await
             .map_err(|e| crate::error::AgentError::Execution(e.to_string()))?;
 

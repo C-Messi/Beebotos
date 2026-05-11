@@ -1092,7 +1092,12 @@ impl AgentRuntime for GatewayAgentRuntime {
         let timeout = tokio::time::Duration::from_secs(task.timeout_secs);
         let result = tokio::time::timeout(timeout, result_rx)
             .await
-            .map_err(|_| GatewayError::agent("Task execution timeout".to_string()))?
+            .map_err(|_| {
+                GatewayError::agent(format!(
+                    "Task execution timeout after {}s",
+                    task.timeout_secs
+                ))
+            })?
             .map_err(|_| GatewayError::agent("Task result channel closed".to_string()))?;
 
         // 🟢 P2 FIX: Calculate duration and record completion metric

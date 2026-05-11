@@ -455,12 +455,8 @@ pub async fn get_agent_status_v2(
 pub struct ExecuteTaskRequest {
     pub task_type: String,
     pub input: serde_json::Value,
-    #[serde(default = "default_timeout")]
-    pub timeout_secs: u64,
-}
-
-fn default_timeout() -> u64 {
-    60
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 pub async fn execute_task_v2(
@@ -488,7 +484,9 @@ pub async fn execute_task_v2(
     let task_config = TaskConfig {
         task_type: req.task_type,
         input: req.input,
-        timeout_secs: req.timeout_secs,
+        timeout_secs: req
+            .timeout_secs
+            .unwrap_or(state.config.models.agent_task_timeout),
         priority: 5,
     };
 

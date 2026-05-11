@@ -144,11 +144,6 @@ pub use device::{
 pub use events::AgentEventBus;
 // 🟢 P1 FIX: AgentLifecycleEvent is in events module, not message_bus
 pub use events::AgentLifecycleEvent;
-pub use react_trace::{
-    clamp_react_max_tool_rounds, format_tool_error, format_unknown_tool_error, sanitize_preview,
-    ReActTraceEvent, ReActTracePhase, ReActTraceSink, DEFAULT_REACT_MAX_TOOL_ROUNDS,
-    MAX_REACT_TOOL_ROUNDS_LIMIT,
-};
 // 🟡 P1 FIX: Re-export kernel integration types
 pub use kernel_integration::{
     AgentKernelTask, KernelAgentBuilder, KernelAgentConfig, KernelIntegrable, KernelTaskRequest,
@@ -212,6 +207,11 @@ pub use planning::{
     StepType,
     TaskDecomposer,
     ToolExecutor,
+};
+pub use react_trace::{
+    clamp_react_max_tool_rounds, format_tool_error, format_unknown_tool_error, sanitize_preview,
+    ReActTraceEvent, ReActTracePhase, ReActTraceSink, DEFAULT_REACT_MAX_TOOL_ROUNDS,
+    MAX_REACT_TOOL_ROUNDS_LIMIT,
 };
 // 🟢 P1 FIX: Gateway AgentRuntime implementation
 pub use runtime::agent_runtime_impl::GatewayAgentRuntime;

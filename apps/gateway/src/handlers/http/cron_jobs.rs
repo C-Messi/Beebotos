@@ -504,7 +504,8 @@ async fn execute_cron_job_inner(
         use beebotos_agents::communication::{Message, MessageType, PlatformType};
 
         let response_id = uuid::Uuid::new_v4().to_string();
-        let response_rx = crate::services::cron_response::register_waiter(response_id.clone()).await;
+        let response_rx =
+            crate::services::cron_response::register_waiter(response_id.clone()).await;
         let platform = PlatformType::WebChat;
         let channel_id = format!("cron:{}", job.id);
         let message = Message {
@@ -534,13 +535,18 @@ async fn execute_cron_job_inner(
             timestamp: chrono::Utc::now(),
         };
 
+        let resolver = state
+            .agent_resolver
+            .as_ref()
+            .ok_or_else(|| GatewayError::internal("Agent resolver not available"))?;
+
         let dispatch_result = processor
-            .process_event(
-                beebotos_agents::communication::channel::ChannelEvent::MessageReceived {
-                    platform,
-                    channel_id,
-                    message,
-                },
+            .handle_message_via_agent(
+                platform,
+                &channel_id,
+                message,
+                resolver.clone(),
+                state.agent_runtime.clone(),
             )
             .await;
 

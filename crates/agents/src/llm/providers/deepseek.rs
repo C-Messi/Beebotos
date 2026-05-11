@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace};
 
-use crate::llm::http_client::{LLMHttpClient, OpenAIRequestBuilder, ProviderConfig};
+use crate::llm::http_client::{LLMHttpClient, ProviderConfig};
 use crate::llm::traits::*;
 use crate::llm::types::*;
 
@@ -31,7 +31,7 @@ impl Default for DeepSeekConfig {
         Self {
             base_url: "https://api.deepseek.com".to_string(),
             api_key: String::new(),
-            default_model: deepseek_models::DEEPSEEK_CHAT.to_string(),
+            default_model: deepseek_models::DEEPSEEK_V4_FLASH.to_string(),
             timeout: std::time::Duration::from_secs(60),
             retry_policy: RetryPolicy::default(),
         }
@@ -50,7 +50,7 @@ impl DeepSeekConfig {
             .unwrap_or_else(|_| "https://api.deepseek.com".to_string());
 
         let default_model = env::var("DEEPSEEK_DEFAULT_MODEL")
-            .unwrap_or_else(|_| deepseek_models::DEEPSEEK_CHAT.to_string());
+            .unwrap_or_else(|_| deepseek_models::DEEPSEEK_V4_FLASH.to_string());
 
         Ok(Self {
             base_url,
@@ -88,7 +88,6 @@ impl ProviderConfig for DeepSeekConfig {
 pub struct DeepSeekProvider {
     config: DeepSeekConfig,
     http_client: LLMHttpClient,
-    request_builder: OpenAIRequestBuilder,
     capabilities: ProviderCapabilities,
 }
 
@@ -100,7 +99,6 @@ impl DeepSeekProvider {
         }
 
         let http_client = LLMHttpClient::new(config.timeout)?;
-        let request_builder = OpenAIRequestBuilder::new(config.default_model.clone());
 
         let capabilities = ProviderCapabilities {
             streaming: true,
@@ -120,7 +118,6 @@ impl DeepSeekProvider {
         Ok(Self {
             config,
             http_client,
-            request_builder,
             capabilities,
         })
     }
@@ -129,6 +126,146 @@ impl DeepSeekProvider {
     pub fn from_env() -> Result<Self, LLMError> {
         let config = DeepSeekConfig::from_env().map_err(|e| LLMError::InvalidRequest(e))?;
         Self::new(config)
+    }
+
+    fn build_body(&self, request: LLMRequest) -> serde_json::Value {
+        use serde_json::json;
+
+        let model = if request.config.model.is_empty() {
+            self.config.default_model.clone()
+        } else {
+            request.config.model
+        };
+
+        let messages: Vec<serde_json::Value> = request
+            .messages
+            .into_iter()
+            .map(|m| {
+                use crate::llm::types::{Content, ImageUrlContent};
+
+                let content_json = if m.content.len() == 1 {
+                    match &m.content[0] {
+                        Content::Text { text } => json!(text),
+                        Content::ImageUrl {
+                            image_url: ImageUrlContent { url, detail },
+                        } => {
+                            let mut arr = vec![json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": url,
+                                }
+                            })];
+                            if let Some(detail) = detail {
+                                arr[0]["image_url"]["detail"] = json!(detail);
+                            }
+                            json!(arr)
+                        }
+                        Content::File { name, source } => json!([{
+                            "type": "file",
+                            "name": name,
+                            "source": source,
+                        }]),
+                    }
+                } else {
+                    json!(m
+                        .content
+                        .into_iter()
+                        .map(|c| match c {
+                            Content::Text { text } => json!({
+                                "type": "text",
+                                "text": text,
+                            }),
+                            Content::ImageUrl {
+                                image_url: ImageUrlContent { url, detail },
+                            } => {
+                                let mut item = json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": url,
+                                    },
+                                });
+                                if let Some(detail) = detail {
+                                    item["image_url"]["detail"] = json!(detail);
+                                }
+                                item
+                            }
+                            Content::File { name, source } => json!({
+                                "type": "file",
+                                "name": name,
+                                "source": source,
+                            }),
+                        })
+                        .collect::<Vec<_>>())
+                };
+
+                let mut obj = json!({
+                    "role": m.role,
+                    "content": content_json,
+                });
+
+                if let Some(name) = m.name {
+                    obj["name"] = json!(name);
+                }
+
+                if let Some(tool_calls) = m.tool_calls {
+                    obj["tool_calls"] = json!(tool_calls);
+                }
+
+                if let Some(tool_call_id) = m.tool_call_id {
+                    obj["tool_call_id"] = json!(tool_call_id);
+                }
+
+                if let Some(reasoning_content) = m.reasoning_content {
+                    obj["reasoning_content"] = json!(reasoning_content);
+                }
+
+                obj
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+        });
+
+        if let Some(temp) = request.config.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(top_p) = request.config.top_p {
+            body["top_p"] = json!(top_p);
+        }
+        if let Some(max_tokens) = request.config.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        if let Some(stop) = request.config.stop {
+            body["stop"] = json!(stop);
+        }
+        if let Some(stream) = request.config.stream {
+            body["stream"] = json!(stream);
+        }
+        if let Some(response_format) = request.config.response_format {
+            body["response_format"] = json!(response_format);
+        }
+        if let Some(tools) = request.config.tools {
+            body["tools"] = json!(tools);
+        }
+        if let Some(tool_choice) = request.config.tool_choice {
+            body["tool_choice"] = json!(tool_choice);
+        }
+        if let Some(presence_penalty) = request.config.presence_penalty {
+            body["presence_penalty"] = json!(presence_penalty);
+        }
+        if let Some(frequency_penalty) = request.config.frequency_penalty {
+            body["frequency_penalty"] = json!(frequency_penalty);
+        }
+        if let Some(seed) = request.config.seed {
+            body["seed"] = json!(seed);
+        }
+        for (key, value) in request.config.extra {
+            body[key] = value;
+        }
+
+        body
     }
 }
 
@@ -145,7 +282,7 @@ impl LLMProvider for DeepSeekProvider {
     async fn complete(&self, request: LLMRequest) -> LLMResult<LLMResponse> {
         debug!("Sending completion request to DeepSeek");
 
-        let body = self.request_builder.build_body(request);
+        let body = self.build_body(request);
         let response = self
             .http_client
             .execute_with_retry(&self.config, "/chat/completions", body)
@@ -176,7 +313,7 @@ impl LLMProvider for DeepSeekProvider {
         let mut request = request;
         request.config.stream = Some(true);
 
-        let body = self.request_builder.build_body(request);
+        let body = self.build_body(request);
         let response = self
             .http_client
             .stream_with_retry(&self.config, "/chat/completions", body)
@@ -241,11 +378,13 @@ impl LLMProvider for DeepSeekProvider {
     async fn list_models(&self) -> LLMResult<Vec<ModelInfo>> {
         Ok(vec![
             ModelInfo {
-                id: deepseek_models::DEEPSEEK_CHAT.to_string(),
-                name: "DeepSeek-V3".to_string(),
-                description: Some("General purpose chat model, 671B MoE".to_string()),
-                context_window: 64_000,
-                max_tokens: 8_192,
+                id: deepseek_models::DEEPSEEK_V4_FLASH.to_string(),
+                name: "DeepSeek-V4-Flash".to_string(),
+                description: Some(
+                    "V4 flash model with thinking and non-thinking modes".to_string(),
+                ),
+                context_window: 1_000_000,
+                max_tokens: 384_000,
                 capabilities: ModelCapabilities {
                     vision: false,
                     function_calling: true,
@@ -254,14 +393,14 @@ impl LLMProvider for DeepSeekProvider {
                 pricing: Some((0.00027, 0.0011)),
             },
             ModelInfo {
-                id: deepseek_models::DEEPSEEK_REASONER.to_string(),
-                name: "DeepSeek-R1".to_string(),
-                description: Some("Reasoning model with CoT, excels at math/coding".to_string()),
-                context_window: 64_000,
-                max_tokens: 8_192,
+                id: deepseek_models::DEEPSEEK_V4_PRO.to_string(),
+                name: "DeepSeek-V4-Pro".to_string(),
+                description: Some("V4 pro model with thinking and non-thinking modes".to_string()),
+                context_window: 1_000_000,
+                max_tokens: 384_000,
                 capabilities: ModelCapabilities {
                     vision: false,
-                    function_calling: false,
+                    function_calling: true,
                     json_mode: true,
                 },
                 pricing: Some((0.00055, 0.00219)),
@@ -274,8 +413,10 @@ use futures::StreamExt;
 
 /// DeepSeek model names
 pub mod deepseek_models {
-    pub const DEEPSEEK_CHAT: &str = "deepseek-chat";
-    pub const DEEPSEEK_REASONER: &str = "deepseek-reasoner";
-    pub const DEEPSEEK_V3: &str = "deepseek-chat";
-    pub const DEEPSEEK_R1: &str = "deepseek-reasoner";
+    pub const DEEPSEEK_V4_FLASH: &str = "deepseek-v4-flash";
+    pub const DEEPSEEK_V4_PRO: &str = "deepseek-v4-pro";
+    pub const DEEPSEEK_CHAT: &str = DEEPSEEK_V4_FLASH;
+    pub const DEEPSEEK_REASONER: &str = DEEPSEEK_V4_PRO;
+    pub const DEEPSEEK_V3: &str = DEEPSEEK_V4_FLASH;
+    pub const DEEPSEEK_R1: &str = DEEPSEEK_V4_PRO;
 }

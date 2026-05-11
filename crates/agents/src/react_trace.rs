@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
 
-pub const DEFAULT_REACT_MAX_TOOL_ROUNDS: u32 = 20;
+pub const DEFAULT_REACT_MAX_TOOL_ROUNDS: u32 = 40;
 pub const MAX_REACT_TOOL_ROUNDS_LIMIT: u32 = 50;
 pub const REACT_TRACE_PREVIEW_CHARS: usize = 1000;
 
@@ -172,14 +172,16 @@ fn redact_sensitive_text(input: &str) -> String {
 
 pub fn format_tool_error(tool_name: &str, reason: impl std::fmt::Display) -> String {
     format!(
-        "Error: Tool '{}' failed: {}. The model can recover by adjusting arguments, choosing a different tool, or explaining the limitation.",
+        "Error: Tool '{}' failed: {}. The model can recover by adjusting arguments, choosing a \
+         different tool, or explaining the limitation.",
         tool_name, reason
     )
 }
 
 pub fn format_unknown_tool_error(tool_name: &str, available_tools: &[String]) -> String {
     format!(
-        "Error: Tool '{}' not found. Available tools: {:?}. The model should choose one of the available tools or answer without a tool if possible.",
+        "Error: Tool '{}' not found. Available tools: {:?}. The model should choose one of the \
+         available tools or answer without a tool if possible.",
         tool_name, available_tools
     )
 }
@@ -190,10 +192,13 @@ mod tests {
 
     #[test]
     fn react_round_defaults_and_clamp_are_stable() {
-        assert_eq!(DEFAULT_REACT_MAX_TOOL_ROUNDS, 20);
+        assert_eq!(DEFAULT_REACT_MAX_TOOL_ROUNDS, 40);
         assert_eq!(clamp_react_max_tool_rounds(0), 1);
         assert_eq!(clamp_react_max_tool_rounds(37), 37);
-        assert_eq!(clamp_react_max_tool_rounds(999), MAX_REACT_TOOL_ROUNDS_LIMIT);
+        assert_eq!(
+            clamp_react_max_tool_rounds(999),
+            MAX_REACT_TOOL_ROUNDS_LIMIT
+        );
     }
 
     #[test]

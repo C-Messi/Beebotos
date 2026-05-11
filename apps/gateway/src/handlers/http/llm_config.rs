@@ -23,6 +23,7 @@ pub struct LlmGlobalConfigResponse {
     pub max_tokens: u32,
     pub system_prompt: String,
     pub request_timeout: u64,
+    pub agent_task_timeout: u64,
     pub providers: Vec<ProviderConfigResponse>,
 }
 
@@ -43,6 +44,11 @@ pub struct UpdateLlmConfigRequest {
     pub provider: String,
     pub model: String,
     pub temperature: f32,
+    /// Optional custom base URL for this provider.
+    pub base_url: Option<String>,
+    /// New API key for this provider. Omitted or blank means keep the existing
+    /// key.
+    pub api_key: Option<String>,
     /// Whether to set this provider as the default. Defaults to true.
     pub set_default: Option<bool>,
 }
@@ -54,7 +60,12 @@ pub async fn get_llm_global_config(
 ) -> Result<Json<LlmGlobalConfigResponse>, GatewayError> {
     require_any_role(&user, &["user", "admin"])?;
 
-    let config = &state.config.models;
+    let active_config = if let Some(ref manager) = state.config_manager {
+        manager.config().await.clone()
+    } else {
+        state.config.clone()
+    };
+    let config = &active_config.models;
 
     let providers = config
         .providers
@@ -76,6 +87,7 @@ pub async fn get_llm_global_config(
         max_tokens: config.max_tokens,
         system_prompt: config.system_prompt.clone(),
         request_timeout: config.request_timeout,
+        agent_task_timeout: config.agent_task_timeout,
         providers,
     }))
 }
@@ -114,6 +126,22 @@ pub async fn update_llm_global_config(
                     .parse()
                     .unwrap_or(req.temperature as f64);
                 table.insert("temperature".to_string(), toml::Value::Float(temp));
+                if let Some(base_url) = req.base_url.as_deref().map(str::trim) {
+                    if !base_url.is_empty() {
+                        table.insert(
+                            "base_url".to_string(),
+                            toml::Value::String(base_url.to_string()),
+                        );
+                    }
+                }
+                if let Some(api_key) = req.api_key.as_deref().map(str::trim) {
+                    if is_new_api_key_value(api_key) {
+                        table.insert(
+                            "api_key".to_string(),
+                            toml::Value::String(api_key.to_string()),
+                        );
+                    }
+                }
             } else {
                 return Err(GatewayError::internal(format!(
                     "Provider '{}' is not a TOML table",
@@ -151,19 +179,28 @@ pub async fn update_llm_global_config(
         .await
         .map_err(|e| GatewayError::internal(format!("Failed to write config file: {}", e)))?;
 
-    // Hot-reload configuration
+    // Hot-reload configuration and rebuild the active LLM provider chain.
     let reload_result = if let Some(ref manager) = state.config_manager {
         match manager.reload().await {
             Ok(changed) => {
-                let msg = if changed {
-                    "Config updated and hot-reloaded"
-                } else {
-                    "Config updated (no changes detected on reload)"
-                };
-                serde_json::json!({
-                    "message": msg,
-                    "status": "ok"
-                })
+                let active_config = manager.config().await.clone();
+                match state.llm_service.reload_config(active_config).await {
+                    Ok(()) => {
+                        let msg = if changed {
+                            "Config updated and LLM provider reloaded"
+                        } else {
+                            "Config updated and LLM provider refreshed"
+                        };
+                        serde_json::json!({
+                            "message": msg,
+                            "status": "ok"
+                        })
+                    }
+                    Err(e) => serde_json::json!({
+                        "message": format!("Config saved but LLM provider reload failed: {}", e),
+                        "status": "partial"
+                    }),
+                }
             }
             Err(e) => serde_json::json!({
                 "message": format!("Config saved but hot-reload failed: {}", e),
@@ -187,4 +224,14 @@ fn mask_api_key(key: &str) -> String {
     } else {
         format!("{}****{}", &key[..4], &key[key.len() - 4..])
     }
+}
+
+fn is_new_api_key_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains("****")
+        && !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "xxxx" | "xxx" | "your_api_key" | "your-api-key" | "api_key" | "apikey"
+        )
 }

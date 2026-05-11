@@ -216,6 +216,9 @@ fn default_system_prompt() -> String {
 fn default_request_timeout() -> u64 {
     90
 }
+pub fn default_agent_task_timeout() -> u64 {
+    600
+}
 fn default_react_max_tool_rounds() -> u32 {
     beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS
 }
@@ -374,6 +377,8 @@ pub struct ModelsConfig {
     pub system_prompt: String,
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
+    #[serde(default = "default_agent_task_timeout")]
+    pub agent_task_timeout: u64,
     #[serde(default = "default_react_max_tool_rounds")]
     pub react_max_tool_rounds: u32,
     #[serde(flatten)]
@@ -389,6 +394,7 @@ impl Default for ModelsConfig {
             max_tokens: default_max_tokens(),
             system_prompt: default_system_prompt(),
             request_timeout: default_request_timeout(),
+            agent_task_timeout: default_agent_task_timeout(),
             react_max_tool_rounds: default_react_max_tool_rounds(),
             providers: HashMap::new(),
         }
@@ -948,6 +954,7 @@ mod tests {
                 default_provider: "kimi".to_string(),
                 fallback_chain: vec!["openai".to_string()],
                 request_timeout: default_request_timeout(),
+                agent_task_timeout: default_agent_task_timeout(),
                 cost_optimization: false,
                 max_tokens: 4096,
                 system_prompt: "You are a helpful assistant.".to_string(),
@@ -1054,6 +1061,10 @@ mod tests {
         assert_eq!(
             default_config.models.react_max_tool_rounds,
             beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS
+        );
+        assert_eq!(
+            default_config.models.agent_task_timeout,
+            default_agent_task_timeout()
         );
 
         let previous = std::env::var("BEE__MODELS__REACT_MAX_TOOL_ROUNDS").ok();

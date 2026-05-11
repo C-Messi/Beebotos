@@ -476,10 +476,9 @@ impl LLMClient {
                         {
                             match handler.execute(&tc.function.arguments).await {
                                 Ok(r) => r,
-                                Err(e) => crate::react_trace::format_tool_error(
-                                    &tc.function.name,
-                                    e,
-                                ),
+                                Err(e) => {
+                                    crate::react_trace::format_tool_error(&tc.function.name, e)
+                                }
                             }
                         } else {
                             let available = tool_handlers

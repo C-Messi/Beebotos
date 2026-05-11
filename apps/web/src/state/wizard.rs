@@ -217,6 +217,10 @@ impl WizardState {
             self.models.react_max_tool_rounds
         ));
         s.push_str(&format!(
+            "agent_task_timeout = {}\n",
+            self.models.agent_task_timeout
+        ));
+        s.push_str(&format!(
             "request_timeout = {}\n\n",
             self.models.request_timeout
         ));
@@ -649,7 +653,8 @@ impl WizardState {
                     fallback_chain: vec!["kimi".to_string()],
                     cost_optimization: false,
                     max_tokens: 4096,
-                    react_max_tool_rounds: 20,
+                    react_max_tool_rounds: 40,
+                    agent_task_timeout: 600,
                     request_timeout: 60,
                     system_prompt: "You are a helpful assistant.".to_string(),
                     providers: vec![ProviderDraft {
@@ -719,7 +724,7 @@ impl WizardState {
                     ProviderDraft {
                         name: "deepseek".to_string(),
                         api_key: String::new(),
-                        model: "deepseek-chat".to_string(),
+                        model: "deepseek-v4-flash".to_string(),
                         base_url: "https://api.deepseek.com".to_string(),
                         temperature: 0.7,
                         context_window: Some(8192),
@@ -815,6 +820,7 @@ pub struct ModelsConfigDraft {
     pub cost_optimization: bool,
     pub max_tokens: u32,
     pub react_max_tool_rounds: u32,
+    pub agent_task_timeout: u64,
     pub system_prompt: String,
     pub request_timeout: u64,
     pub providers: Vec<ProviderDraft>,

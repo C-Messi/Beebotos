@@ -237,16 +237,13 @@ impl UnifiedReActExecutor {
                                             result
                                         }
                                     }
-                                    Err(e) => {
-                                        crate::react_trace::format_tool_error(&tool_name, e)
-                                    }
+                                    Err(e) => crate::react_trace::format_tool_error(&tool_name, e),
                                 }
                             }
                             None => {
                                 let available: Vec<_> = available_tools.keys().cloned().collect();
                                 crate::react_trace::format_unknown_tool_error(
-                                    &tool_name,
-                                    &available,
+                                    &tool_name, &available,
                                 )
                             }
                         }
@@ -349,7 +346,8 @@ impl UnifiedReActExecutor {
             uuid::Uuid::new_v4(),
             PlatformType::Custom,
             format!(
-                "[System] 已达到最大思考轮数（{}轮）。请基于已收集的所有数据，立即输出最终分析结论（final_answer），不允许再调用工具。",
+                "[System] 已达到最大思考轮数（{}轮）。请基于已收集的所有数据，\
+                 立即输出最终分析结论（final_answer），不允许再调用工具。",
                 self.config.max_rounds
             ),
         ));

@@ -31,10 +31,7 @@ impl GatewayLLMInterface {
         }
     }
 
-    pub fn with_react_trace_sink(
-        mut self,
-        sink: Arc<dyn beebotos_agents::ReActTraceSink>,
-    ) -> Self {
+    pub fn with_react_trace_sink(mut self, sink: Arc<dyn beebotos_agents::ReActTraceSink>) -> Self {
         self.react_trace_sink = Some(sink);
         self
     }
@@ -59,6 +56,9 @@ impl GatewayLLMInterface {
                         if let Ok(tool_calls) = serde_json::from_str(tool_calls_json) {
                             out = out.with_tool_calls(tool_calls);
                         }
+                    }
+                    if let Some(reasoning_content) = msg.metadata.get("reasoning_content") {
+                        out.reasoning_content = Some(reasoning_content.clone());
                     }
                     llm_messages.push(out);
                 }
@@ -278,12 +278,14 @@ impl beebotos_agents::communication::LLMCallInterface for GatewayLLMInterface {
             })?;
 
         if !turn.tool_calls.is_empty() {
-            self.emit_tool_call_messages(&context, &turn.tool_calls).await;
+            self.emit_tool_call_messages(&context, &turn.tool_calls)
+                .await;
         }
 
         Ok(beebotos_agents::communication::ToolAwareResponse {
             content: turn.content,
             tool_calls: turn.tool_calls,
+            reasoning_content: turn.reasoning_content,
         })
     }
 
@@ -504,10 +506,7 @@ impl AgentRuntimeManager {
         }
     }
 
-    pub fn with_react_trace_sink(
-        mut self,
-        sink: Arc<dyn beebotos_agents::ReActTraceSink>,
-    ) -> Self {
+    pub fn with_react_trace_sink(mut self, sink: Arc<dyn beebotos_agents::ReActTraceSink>) -> Self {
         self.react_trace_sink = Some(sink);
         self
     }
