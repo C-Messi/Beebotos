@@ -471,6 +471,8 @@ pub struct KernelAgentBuilder {
     with_replanner: Option<Arc<dyn crate::planning::RePlanner>>,
     with_skill_catalog: Option<String>,
     with_mcp: Option<Arc<crate::mcp::MCPManager>>,
+    with_max_rounds: Option<u32>,
+    with_react_trace_sink: Option<Arc<dyn crate::react_trace::ReActTraceSink>>,
     // 🆕 SKILL MATCHING V2: Skill selector for LLM-driven matching
     with_skill_selector: Option<Arc<crate::skill_matching::SkillSelector>>,
     // 🆕 SKILL MATCHING V2: Trace store for observability
@@ -495,6 +497,8 @@ impl KernelAgentBuilder {
             with_replanner: None,
             with_skill_catalog: None,
             with_mcp: None,
+            with_max_rounds: None,
+            with_react_trace_sink: None,
             with_skill_selector: None,
             with_trace_store: None,
         }
@@ -581,6 +585,19 @@ impl KernelAgentBuilder {
         self
     }
 
+    pub fn with_max_rounds(mut self, max_rounds: u32) -> Self {
+        self.with_max_rounds = Some(max_rounds);
+        self
+    }
+
+    pub fn with_react_trace_sink(
+        mut self,
+        sink: Arc<dyn crate::react_trace::ReActTraceSink>,
+    ) -> Self {
+        self.with_react_trace_sink = Some(sink);
+        self
+    }
+
     /// 🆕 SKILL MATCHING V2: Set skill selector for LLM-driven matching
     pub fn with_skill_selector(
         mut self,
@@ -610,6 +627,14 @@ impl KernelAgentBuilder {
 
         // Build agent
         let mut agent = Agent::new(agent_config.clone());
+
+        if let Some(max_rounds) = self.with_max_rounds {
+            agent = agent.with_max_rounds(max_rounds);
+        }
+
+        if let Some(sink) = self.with_react_trace_sink {
+            agent = agent.with_react_trace_sink(sink);
+        }
 
         if let Some(wallet) = self.with_wallet {
             agent = agent.with_wallet(wallet);

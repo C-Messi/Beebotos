@@ -559,6 +559,16 @@ fn StepLlmModels(state: RwSignal<WizardState>) -> impl IntoView {
                         on:change=move |e| state.update(|s| s.models.request_timeout = event_target_value(&e).parse().unwrap_or(60))
                     />
                 </div>
+                <div class="form-group">
+                    <label>"ReAct Tool Rounds"</label>
+                    <input
+                        type="number"
+                        min="1"
+                        max="50"
+                        prop:value=move || state.get().models.react_max_tool_rounds.to_string()
+                        on:change=move |e| state.update(|s| s.models.react_max_tool_rounds = event_target_value(&e).parse::<u32>().unwrap_or(20).clamp(1, 50))
+                    />
+                </div>
             </div>
 
             <div class="form-group checkbox-group">

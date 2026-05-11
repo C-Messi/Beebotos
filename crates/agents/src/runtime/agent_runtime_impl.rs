@@ -55,6 +55,8 @@ pub struct GatewayAgentRuntime {
     skill_catalog: RwLock<Option<String>>,
     /// 🆕 MCP manager for external tool access
     mcp_manager: Option<Arc<crate::mcp::MCPManager>>,
+    /// Optional sink for live ReAct/tool trace events.
+    react_trace_sink: Option<Arc<dyn crate::react_trace::ReActTraceSink>>,
 }
 
 /// Handle to an agent's task
@@ -146,6 +148,7 @@ impl GatewayAgentRuntime {
             skill_registry: Some(skill_registry.clone()),
             skill_catalog: RwLock::new(None),
             mcp_manager: None,
+            react_trace_sink: None,
         };
 
         Ok(runtime)
@@ -178,6 +181,14 @@ impl GatewayAgentRuntime {
     /// 🆕 Inject MCP manager for external tool access
     pub fn with_mcp(mut self, manager: Arc<crate::mcp::MCPManager>) -> Self {
         self.mcp_manager = Some(manager);
+        self
+    }
+
+    pub fn with_react_trace_sink(
+        mut self,
+        sink: Arc<dyn crate::react_trace::ReActTraceSink>,
+    ) -> Self {
+        self.react_trace_sink = Some(sink);
         self
     }
 
@@ -643,6 +654,7 @@ impl GatewayAgentRuntime {
             skill_registry: Some(skill_registry),
             skill_catalog: RwLock::new(None),
             mcp_manager: None,
+            react_trace_sink: None,
         }
     }
 
@@ -881,7 +893,12 @@ impl AgentRuntime for GatewayAgentRuntime {
                 .with_config(agent_config.clone())
                 .with_kernel(kernel.clone())
                 .with_state_manager(self.state_manager.clone())
-                .with_capabilities(capabilities);
+                .with_capabilities(capabilities)
+                .with_max_rounds(self.config.max_tool_rounds);
+
+            if let Some(ref sink) = self.react_trace_sink {
+                builder = builder.with_react_trace_sink(sink.clone());
+            }
 
             if let Some(catalog) = skill_catalog {
                 builder = builder.with_skill_catalog(catalog);
@@ -938,7 +955,11 @@ impl AgentRuntime for GatewayAgentRuntime {
             }
         } else {
             // Local execution (for testing)
-            let _agent = Agent::new(agent_config.clone());
+            let mut _agent =
+                Agent::new(agent_config.clone()).with_max_rounds(self.config.max_tool_rounds);
+            if let Some(ref sink) = self.react_trace_sink {
+                _agent = _agent.with_react_trace_sink(sink.clone());
+            }
             let (tx, _rx) = mpsc::unbounded_channel();
 
             AgentTaskHandle {
@@ -1206,6 +1227,7 @@ mod tests {
             kernel_enabled: false,
             sandbox_level: beebotos_gateway_lib::agent_runtime::SandboxLevel::None,
             database_url: "sqlite://./data/beebotos.db".to_string(),
+            max_tool_rounds: crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS,
         };
 
         let runtime = GatewayAgentRuntime::new(None, None, config, None).await;

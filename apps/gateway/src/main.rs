@@ -414,15 +414,24 @@ impl AppState {
         };
 
         // 🟢 P1 FIX: Initialize AgentRuntime trait implementation
+        let react_max_tool_rounds =
+            beebotos_agents::clamp_react_max_tool_rounds(config.models.react_max_tool_rounds);
         let agent_runtime_config = AgentRuntimeConfig {
             max_agents: 1000,
             kernel_enabled: true,
             sandbox_level: SandboxLevel::Kernel,
             database_url: config.database.url.clone(),
+            max_tool_rounds: react_max_tool_rounds,
         };
-        let llm_interface: Arc<dyn beebotos_agents::communication::LLMCallInterface> = Arc::new(
-            crate::services::agent_runtime_manager::GatewayLLMInterface::new(llm_service.clone()),
-        );
+        let mut gateway_llm_interface =
+            crate::services::agent_runtime_manager::GatewayLLMInterface::new(llm_service.clone());
+        if let Some(ref ws) = ws_manager {
+            gateway_llm_interface = gateway_llm_interface.with_react_trace_sink(Arc::new(
+                crate::services::react_trace_ws::WebSocketReActTraceSink::new(ws.clone()),
+            ));
+        }
+        let llm_interface: Arc<dyn beebotos_agents::communication::LLMCallInterface> =
+            Arc::new(gateway_llm_interface);
 
         // 🟢 P0 FIX: Initialize SkillRegistry **before** AgentRuntime so it can be
         // injected
@@ -549,6 +558,13 @@ impl AppState {
                 .clone()
                 .unwrap_or_else(|| Arc::new(beebotos_agents::mcp::MCPManager::new())),
         );
+        let gateway_runtime = if let Some(ref ws) = ws_manager {
+            gateway_runtime.with_react_trace_sink(Arc::new(
+                crate::services::react_trace_ws::WebSocketReActTraceSink::new(ws.clone()),
+            ))
+        } else {
+            gateway_runtime
+        };
 
         // Recover agents after MCP manager is configured so they have access to MCP
         // tools
@@ -560,17 +576,25 @@ impl AppState {
         info!("✅ AgentRuntime (trait-based) initialized with SkillRegistry and MCP");
 
         // Legacy: Agent runtime manager bridges gateway with beebotos_agents
-        let agent_runtime_manager = Arc::new(
-            AgentRuntimeManager::new_with_default_state_manager(
-                Some(kernel.clone()),
-                config.clone(),
-                llm_service.clone(),
-                memory_system.clone(),
-                Some(skill_registry.clone()),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to initialize AgentRuntimeManager: {}", e))?,
-        );
+        let agent_runtime_manager = AgentRuntimeManager::new_with_default_state_manager(
+            Some(kernel.clone()),
+            config.clone(),
+            llm_service.clone(),
+            memory_system.clone(),
+            Some(skill_registry.clone()),
+            mcp_manager.clone(),
+            react_max_tool_rounds,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to initialize AgentRuntimeManager: {}", e))?;
+        let agent_runtime_manager = if let Some(ref ws) = ws_manager {
+            agent_runtime_manager.with_react_trace_sink(Arc::new(
+                crate::services::react_trace_ws::WebSocketReActTraceSink::new(ws.clone()),
+            ))
+        } else {
+            agent_runtime_manager
+        };
+        let agent_runtime_manager = Arc::new(agent_runtime_manager);
 
         // Legacy: AgentService now owns the kernel integration
         let agent_service = AgentService::new(
@@ -1229,6 +1253,11 @@ async fn main() -> anyhow::Result<()> {
             app_state.skill_registry.clone(),
             app_state.workflow_registry.clone(),
             clawhub_client,
+            app_state.ws_manager.as_ref().map(|ws| {
+                Arc::new(crate::services::react_trace_ws::WebSocketReActTraceSink::new(
+                    ws.clone(),
+                )) as Arc<dyn beebotos_agents::ReActTraceSink>
+            }),
         )));
     }
     let mut app_state = Arc::new(app_state);
@@ -2890,6 +2919,7 @@ mod tests {
                 cost_optimization: false,
                 max_tokens: 4096,
                 system_prompt: "You are a helpful assistant.".to_string(),
+                react_max_tool_rounds: beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS,
                 providers: {
                     let mut map = HashMap::new();
                     map.insert(

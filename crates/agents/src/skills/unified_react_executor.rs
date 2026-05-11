@@ -39,7 +39,7 @@ pub struct UnifiedReActConfig {
 impl Default for UnifiedReActConfig {
     fn default() -> Self {
         Self {
-            max_rounds: 10,
+            max_rounds: crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS as usize,
             round_timeout_sec: 30,
             enable_reflection: true,
             require_structured_output: true,
@@ -238,15 +238,15 @@ impl UnifiedReActExecutor {
                                         }
                                     }
                                     Err(e) => {
-                                        format!("[Error] Tool execution failed: {}", e)
+                                        crate::react_trace::format_tool_error(&tool_name, e)
                                     }
                                 }
                             }
                             None => {
                                 let available: Vec<_> = available_tools.keys().cloned().collect();
-                                format!(
-                                    "[Error] Tool '{}' not found. Available tools: {:?}",
-                                    tool_name, available
+                                crate::react_trace::format_unknown_tool_error(
+                                    &tool_name,
+                                    &available,
                                 )
                             }
                         }
@@ -348,9 +348,10 @@ impl UnifiedReActExecutor {
         messages.push(CommMessage::new(
             uuid::Uuid::new_v4(),
             PlatformType::Custom,
-            "[System] 已达到最大思考轮数（10轮）。请基于已收集的所有数据，\
-             立即输出最终分析结论（final_answer），不允许再调用工具。"
-                .to_string(),
+            format!(
+                "[System] 已达到最大思考轮数（{}轮）。请基于已收集的所有数据，立即输出最终分析结论（final_answer），不允许再调用工具。",
+                self.config.max_rounds
+            ),
         ));
 
         let forced_response = self

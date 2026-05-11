@@ -17,7 +17,7 @@ use crate::components::webchat::{
 };
 use crate::state::{use_auth_state, use_chat_ui_state, use_webchat_state};
 use crate::utils::get_user_id;
-use crate::webchat::{ChatMessage, MessageRole};
+use crate::webchat::{ChatMessage, MessageRole, ReactTraceEvent};
 
 /// 获取或创建持久化的会话 ID（仅作本地缓存，后端为准）
 fn get_stored_session_id() -> Option<String> {
@@ -85,6 +85,7 @@ pub fn WebchatPage() -> impl IntoView {
                                         .into(),
                                     );
                                     chat_state.current_messages.set(msgs.clone());
+                                    chat_state.react_traces.set(Vec::new());
                                     chat_state.message_cache.update(|cache| {
                                         cache.insert(id.clone(), msgs);
                                     });
@@ -112,6 +113,7 @@ pub fn WebchatPage() -> impl IntoView {
                                     .into(),
                                 );
                                 chat_state.current_messages.set(msgs.clone());
+                                chat_state.react_traces.set(Vec::new());
                                 chat_state.message_cache.update(|cache| {
                                     cache.insert(id.clone(), msgs);
                                 });
@@ -187,6 +189,15 @@ pub fn WebchatPage() -> impl IntoView {
                             {
                                 chat_state_clone.add_message(message);
                                 chat_state_clone.is_sending.set(false);
+                                chat_state_clone.is_streaming.set(false);
+                            }
+                        }
+                    } else if json.get("type").and_then(|v| v.as_str()) == Some("react_trace") {
+                        if let Some(event_json) = json.get("event") {
+                            if let Ok(event) =
+                                serde_json::from_value::<ReactTraceEvent>(event_json.clone())
+                            {
+                                chat_state_clone.add_react_trace(event);
                             }
                         }
                     }
@@ -226,6 +237,7 @@ pub fn WebchatPage() -> impl IntoView {
                     match service.get_messages(&session_id).await {
                         Ok(msgs) => {
                             chat_state_refresh.current_messages.set(msgs.clone());
+                            chat_state_refresh.react_traces.set(Vec::new());
                             chat_state_refresh.message_cache.update(|cache| {
                                 cache.insert(session_id.clone(), msgs);
                             });
@@ -378,8 +390,10 @@ pub fn WebchatPage() -> impl IntoView {
                 .with(|cache| cache.get(&id).cloned());
             if let Some(msgs) = cached {
                 chat_state.current_messages.set(msgs);
+                chat_state.react_traces.set(Vec::new());
             } else {
                 chat_state.current_messages.set(Vec::new());
+                chat_state.react_traces.set(Vec::new());
                 wasm_bindgen_futures::spawn_local(async move {
                     let client = create_client();
                     client.set_auth_token(auth_state.get_token());
@@ -395,6 +409,7 @@ pub fn WebchatPage() -> impl IntoView {
                                 .into(),
                             );
                             chat_state.current_messages.set(msgs.clone());
+                            chat_state.react_traces.set(Vec::new());
                             chat_state.message_cache.update(|cache| {
                                 cache.insert(id.clone(), msgs);
                             });
@@ -430,6 +445,7 @@ pub fn WebchatPage() -> impl IntoView {
                         chat_state.sessions.update(|s| s.push(session));
                         chat_state.current_session_id.set(Some(id.clone()));
                         chat_state.current_messages.set(Vec::new());
+                        chat_state.react_traces.set(Vec::new());
                         store_session_id(&id);
                     }
                     Err(e) => {
@@ -481,6 +497,7 @@ pub fn WebchatPage() -> impl IntoView {
                     {move || view! {
                         <MessageList
                             messages=chat_state.current_messages.into()
+                            react_traces=chat_state.react_traces.into()
                             is_streaming=chat_state.is_streaming.get()
                             streaming_content=chat_state.streaming_content.get()
                         />

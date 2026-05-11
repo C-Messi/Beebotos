@@ -378,15 +378,18 @@ impl ActionHandler for DefaultActionHandler {
                     let params_value = serde_json::json!(parameters);
                     match tool.execute(&params_value).await {
                         Ok(result) => ExecutionResult::success(Some(result)),
-                        Err(e) => ExecutionResult::failure(format!("Tool execution failed: {}", e)),
+                        Err(e) => {
+                            ExecutionResult::failure(crate::react_trace::format_tool_error(
+                                tool_name, e,
+                            ))
+                        }
                     }
                 } else {
                     // Tool not registered - return helpful error
                     let available_tools: Vec<String> = registry.keys().cloned().collect();
-                    ExecutionResult::failure(format!(
-                        "Tool '{}' not found. Available tools: {:?}. Register tools using \
-                         register_tool() before execution.",
-                        tool_name, available_tools
+                    ExecutionResult::failure(crate::react_trace::format_unknown_tool_error(
+                        tool_name,
+                        &available_tools,
                     ))
                 }
             }

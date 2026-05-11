@@ -54,6 +54,7 @@ otel_endpoint = "http://localhost:4317"
 default_provider = "kimi"
 fallback_chain = []
 max_tokens = 4096
+react_max_tool_rounds = 20
 request_timeout = 180
 system_prompt = "You are a helpful assistant."
 
@@ -136,16 +137,25 @@ mutual_tls = false
 # use_sse = true
 
 # Alpaca Trading API MCP Server
-# Provides 60+ tools for stock trading, market data, and account management.
-# Requires ALPACA_API_KEY and ALPACA_SECRET_KEY from https://alpaca.markets/
+# Provides tools for account, trading, watchlists, assets, stock/crypto/options
+# market data, corporate actions, and news.
+# Required credentials are read from the BeeBotOS process environment.
+# Put real values in .env or the service manager, not in this TOML file:
+#   ALPACA_API_KEY=...
+#   ALPACA_SECRET_KEY=...
+#   ALPACA_PAPER_TRADE=true
 [[mcp.servers]]
 name = "alpaca"
 transport = "stdio"
-command = "uv"
-args = ["run", "--quiet", "python", "-m", "alpaca_mcp_server.cli"]
-working_dir = "/root/alpaca-mcp-server"
-# TODO: Fill in your Alpaca API credentials
-env = { ALPACA_API_KEY = "PKJX2TXVDNC33FEM3TSRKRSP4S", ALPACA_SECRET_KEY = "9AyE34tuoTj1TSbZDpmfHmkrrSf7M16QUQBTEJm6M7mR" }
+command = "/home/huangrui/alpaca-mcp-server/.venv/bin/python"
+args = ["/home/huangrui/alpaca-mcp-server/scripts/beebotos_mcp_adapter.py"]
+working_dir = "/home/huangrui/alpaca-mcp-server"
+
+[mcp.servers.env]
+ALPACA_API_KEY = "${ALPACA_API_KEY}"
+ALPACA_SECRET_KEY = "${ALPACA_SECRET_KEY}"
+ALPACA_PAPER_TRADE = "${ALPACA_PAPER_TRADE}"
+ALPACA_TOOLSETS = "${ALPACA_TOOLSETS}"
 
 [mcp]
 auto_init = true
@@ -155,4 +165,4 @@ retry_count = 3
 enforce_tls = true
 # Security: allowed commands for stdio transport (empty = allow all)
 # Examples: ["npx", "python", "/usr/local/bin/mcp-server"]
-allowed_commands = []
+allowed_commands = ["/home/huangrui/alpaca-mcp-server/.venv/bin/python"]

@@ -271,7 +271,13 @@ async fn register_job_with_scheduler(
             parse_every_to_cron(&job.schedule_expr)
                 .ok_or_else(|| GatewayError::bad_request("Invalid interval expression"))?
         }
-        crate::services::cron_job_service::ScheduleType::Cron => job.schedule_expr.clone(),
+        crate::services::cron_job_service::ScheduleType::Cron => {
+            normalize_cron_for_scheduler(&job.schedule_expr).ok_or_else(|| {
+                GatewayError::bad_request(
+                    "Cron expression must have 5, 6, or 7 fields for scheduler registration",
+                )
+            })?
+        }
     };
 
     let job_id = job.id.clone();
@@ -382,8 +388,22 @@ async fn register_job_with_scheduler(
     Ok(())
 }
 
-/// Convert interval expressions like "5m", "30m", "1h", "1d" to cron
-/// expressions
+/// Normalize user-facing cron expressions for tokio-cron-scheduler.
+///
+/// The UI/API accepts standard 5-field Unix cron (min hour day month dow).
+/// tokio-cron-scheduler uses the cron crate, which expects seconds as the
+/// first field. Keep existing 6/7-field expressions intact for compatibility.
+fn normalize_cron_for_scheduler(expr: &str) -> Option<String> {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    match parts.len() {
+        5 => Some(format!("0 {}", parts.join(" "))),
+        6 | 7 => Some(parts.join(" ")),
+        _ => None,
+    }
+}
+
+/// Convert interval expressions like "30s", "5m", "30m", "1h", "1d" to
+/// scheduler cron expressions with an explicit seconds field.
 fn parse_every_to_cron(expr: &str) -> Option<String> {
     let expr = expr.trim();
     if expr.len() < 2 {
@@ -392,17 +412,39 @@ fn parse_every_to_cron(expr: &str) -> Option<String> {
     let (num_str, unit) = expr.split_at(expr.len() - 1);
     let num: u32 = num_str.parse().ok()?;
     match unit {
+        "s" => {
+            if num == 0 || num > 59 {
+                None
+            } else {
+                Some(format!("*/{} * * * * *", num))
+            }
+        }
         "m" => {
+            if num == 0 {
+                return None;
+            }
             if num >= 60 {
                 let hours = num / 60;
                 let mins = num % 60;
-                Some(format!("{} */{} * * *", mins, hours))
+                Some(format!("0 {} */{} * * *", mins, hours))
             } else {
-                Some(format!("*/{} * * * *", num))
+                Some(format!("0 */{} * * * *", num))
             }
         }
-        "h" => Some(format!("0 */{} * * *", num)),
-        "d" => Some(format!("0 0 */{} * *", num)),
+        "h" => {
+            if num == 0 {
+                None
+            } else {
+                Some(format!("0 0 */{} * * *", num))
+            }
+        }
+        "d" => {
+            if num == 0 {
+                None
+            } else {
+                Some(format!("0 0 0 */{} * *", num))
+            }
+        }
         _ => None,
     }
 }
@@ -416,8 +458,10 @@ async fn execute_cron_job(
     state: &Arc<AppState>,
     job: &crate::services::cron_job_service::CronJob,
 ) -> Result<String, GatewayError> {
+    const CRON_AGENT_RESPONSE_TIMEOUT_SECS: u64 = 185;
+
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(CRON_AGENT_RESPONSE_TIMEOUT_SECS),
         execute_cron_job_inner(state, job),
     )
     .await;
@@ -434,7 +478,10 @@ async fn execute_cron_job(
             Err(e)
         }
         Err(_) => {
-            let err = "Cron job execution timed out after 60 seconds".to_string();
+            let err = format!(
+                "Cron job execution timed out after {} seconds",
+                CRON_AGENT_RESPONSE_TIMEOUT_SECS
+            );
             let _ = notify_cron_result(state, job, "timeout", "", &err).await;
             Err(GatewayError::internal(err))
         }
@@ -450,6 +497,8 @@ async fn execute_cron_job_inner(
 
         use beebotos_agents::communication::{Message, MessageType, PlatformType};
 
+        let response_id = uuid::Uuid::new_v4().to_string();
+        let response_rx = crate::services::cron_response::register_waiter(response_id.clone()).await;
         let platform = PlatformType::WebChat;
         let channel_id = format!("cron:{}", job.id);
         let message = Message {
@@ -463,6 +512,7 @@ async fn execute_cron_job_inner(
                 m.insert("sender_id".to_string(), "cron".to_string());
                 m.insert("cron_job_id".to_string(), job.id.clone());
                 m.insert("cron_job_name".to_string(), job.name.clone());
+                m.insert("cron_response_id".to_string(), response_id.clone());
                 // 🆕 FIX (P1): Pass context_mode so Agent can decide session strategy
                 m.insert(
                     "context_mode".to_string(),
@@ -478,7 +528,7 @@ async fn execute_cron_job_inner(
             timestamp: chrono::Utc::now(),
         };
 
-        let _ = processor
+        let dispatch_result = processor
             .process_event(
                 beebotos_agents::communication::channel::ChannelEvent::MessageReceived {
                     platform,
@@ -488,10 +538,25 @@ async fn execute_cron_job_inner(
             )
             .await;
 
-        Ok(format!(
-            "Dispatched cron job '{}' to agent system",
-            job.name
-        ))
+        if let Err(e) = dispatch_result {
+            crate::services::cron_response::cancel(&response_id).await;
+            return Err(e);
+        }
+
+        match tokio::time::timeout(std::time::Duration::from_secs(180), response_rx).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => Err(GatewayError::internal(format!(
+                "Cron job '{}' was dispatched, but Agent response channel closed before a reply",
+                job.name
+            ))),
+            Err(_) => {
+                crate::services::cron_response::cancel(&response_id).await;
+                Err(GatewayError::internal(format!(
+                    "Cron job '{}' timed out waiting for Agent response",
+                    job.name
+                )))
+            }
+        }
     } else {
         Err(GatewayError::internal("Message processor not available"))
     }

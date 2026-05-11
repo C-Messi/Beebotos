@@ -25,7 +25,7 @@ pub struct ReActConfig {
 impl Default for ReActConfig {
     fn default() -> Self {
         Self {
-            max_steps: 10,
+            max_steps: crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS as usize,
             stop_phrases: vec!["FINAL ANSWER:".to_string(), "Task completed".to_string()],
             max_history_chars: 8000,
         }
@@ -156,14 +156,11 @@ impl ReActExecutor {
                 let observation = match self.tools.get(&tool_call.name) {
                     Some(tool) => match tool.execute(&tool_call.arguments).await {
                         Ok(result) => result,
-                        Err(e) => format!("Error: {}", e),
+                        Err(e) => crate::react_trace::format_tool_error(&tool_call.name, e),
                     },
                     None => {
                         let available: Vec<_> = self.tools.keys().cloned().collect();
-                        format!(
-                            "Error: Tool '{}' not found. Available tools: {:?}",
-                            tool_call.name, available
-                        )
+                        crate::react_trace::format_unknown_tool_error(&tool_call.name, &available)
                     }
                 };
 

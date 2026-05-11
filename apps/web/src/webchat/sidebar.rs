@@ -96,6 +96,7 @@ impl SideQuestion {
                 model: None,
                 latency_ms: None,
                 edits: vec![],
+                ..Default::default()
             },
             token_usage: None,
         }

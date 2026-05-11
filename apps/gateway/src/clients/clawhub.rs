@@ -8,6 +8,8 @@ use reqwest::Client;
 
 use super::{HubError, SkillMetadata};
 
+const DEFAULT_CLAWHUB_URL: &str = "https://wry-manatee-359.convex.site/api/v1";
+
 /// ClawHub API client
 #[derive(Debug, Clone)]
 pub struct ClawHubClient {
@@ -20,7 +22,9 @@ impl ClawHubClient {
     /// Create new ClawHub client
     pub fn new() -> Result<Self, HubError> {
         let base_url = std::env::var("CLAWHUB_URL")
-            .unwrap_or_else(|_| "https://clawhub.ai/api/v1".to_string());
+            .unwrap_or_else(|_| DEFAULT_CLAWHUB_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
 
         let api_key = std::env::var("CLAWHUB_API_KEY").ok();
 
@@ -38,6 +42,7 @@ impl ClawHubClient {
 
     /// Create with custom configuration
     pub fn with_config(base_url: String, api_key: Option<String>) -> Result<Self, HubError> {
+        let base_url = base_url.trim_end_matches('/').to_string();
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -60,6 +65,33 @@ impl ClawHubClient {
         }
 
         req.header("User-Agent", "BeeBotOS-Gateway/1.0")
+    }
+
+    async fn fetch_download_path(&self, path: &str) -> Result<Vec<u8>, HubError> {
+        let req = self.build_request(reqwest::Method::GET, path);
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HubError::Network(e.to_string()))?;
+
+        match resp.status() {
+            reqwest::StatusCode::OK => {
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| HubError::DownloadFailed(e.to_string()))?;
+                Ok(bytes.to_vec())
+            }
+            reqwest::StatusCode::NOT_FOUND => Err(HubError::DownloadNotSupported),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(HubError::AuthFailed("Invalid API key".to_string()))
+            }
+            status => Err(HubError::DownloadFailed(format!(
+                "Download failed: {}",
+                status
+            ))),
+        }
     }
 
     /// Search skills on ClawHub
@@ -363,41 +395,45 @@ impl ClawHubClient {
         }
     }
 
-    /// Download skill package (WASM + manifest)
+    /// Download skill package (SKILL.md/scripts/assets or WASM + manifest)
     pub async fn download_skill(
         &self,
         id: &str,
         version: Option<&str>,
     ) -> Result<Vec<u8>, HubError> {
-        let path = if let Some(ver) = version {
-            format!("/skills/{}/download?version={}", id, ver)
+        let encoded_id = urlencoding::encode(id);
+        let mut paths = Vec::new();
+
+        paths.push(format!("/download?slug={}", encoded_id));
+
+        if let Some(ver) = version {
+            paths.push(format!(
+                "/skills/{}/download?version={}",
+                encoded_id,
+                urlencoding::encode(ver)
+            ));
+            paths.push(format!("/skills/{}/download", encoded_id));
         } else {
-            format!("/skills/{}/download", id)
-        };
+            paths.push(format!("/skills/{}/download", encoded_id));
+        }
 
-        let req = self.build_request(reqwest::Method::GET, &path);
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HubError::Network(e.to_string()))?;
-
-        match resp.status() {
-            reqwest::StatusCode::OK => {
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| HubError::DownloadFailed(e.to_string()))?;
-                Ok(bytes.to_vec())
+        let mut last_not_supported = false;
+        for path in paths {
+            match self.fetch_download_path(&path).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(HubError::DownloadNotSupported) => {
+                    last_not_supported = true;
+                }
+                Err(e) => return Err(e),
             }
-            reqwest::StatusCode::NOT_FOUND => Err(HubError::DownloadNotSupported),
-            reqwest::StatusCode::UNAUTHORIZED => {
-                Err(HubError::AuthFailed("Invalid API key".to_string()))
-            }
-            status => Err(HubError::DownloadFailed(format!(
-                "Download failed: {}",
-                status
-            ))),
+        }
+
+        if last_not_supported {
+            Err(HubError::DownloadNotSupported)
+        } else {
+            Err(HubError::DownloadFailed(
+                "No download paths attempted".to_string(),
+            ))
         }
     }
 

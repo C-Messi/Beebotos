@@ -359,6 +359,8 @@ pub struct RuntimeConfig {
     pub sandbox_level: SandboxLevel,
     /// Database connection string
     pub database_url: String,
+    /// Maximum native tool/ReAct rounds per task.
+    pub max_tool_rounds: u32,
 }
 
 /// Sandbox security level

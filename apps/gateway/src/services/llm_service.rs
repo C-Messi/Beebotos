@@ -21,6 +21,12 @@ use tracing::{debug, info, warn};
 use crate::config::{BeeBotOSConfig, ModelProviderConfig};
 use crate::error::GatewayError;
 
+#[derive(Debug, Clone, Default)]
+pub struct ChatTurnResponse {
+    pub content: String,
+    pub tool_calls: Vec<beebotos_agents::llm::ToolCall>,
+}
+
 /// Metrics for LLM service
 #[derive(Debug, Default)]
 pub struct LlmMetrics {
@@ -565,6 +571,35 @@ impl LlmService {
         tool_choice: Option<String>,
         model_override: Option<String>,
     ) -> Result<String, GatewayError> {
+        let turn = self
+            .chat_turn(
+                messages,
+                max_tokens_override,
+                tools.clone(),
+                tool_choice.clone(),
+                model_override,
+            )
+            .await?;
+        if !turn.tool_calls.is_empty() {
+            let skill_lines: Vec<String> = turn
+                .tool_calls
+                .iter()
+                .map(|tc| format!("SKILL:{}|{}", tc.function.name, tc.function.arguments))
+                .collect();
+            return Ok(skill_lines.join("\n"));
+        }
+        Ok(turn.content)
+    }
+
+    /// Execute a single chat completion turn and preserve native tool calls.
+    pub async fn chat_turn(
+        &self,
+        messages: Vec<LLMMessage>,
+        max_tokens_override: Option<u32>,
+        tools: Option<Vec<beebotos_agents::llm::Tool>>,
+        tool_choice: Option<String>,
+        model_override: Option<String>,
+    ) -> Result<ChatTurnResponse, GatewayError> {
         let start_time = std::time::Instant::now();
 
         let mut request_config = RequestConfig {
@@ -621,22 +656,17 @@ impl LlmService {
                                     finish_reason
                                 );
                             }
-                            let skill_lines: Vec<String> = tool_calls
-                                .iter()
-                                .map(|tc| {
-                                    format!("SKILL:{}|{}", tc.function.name, tc.function.arguments)
-                                })
-                                .collect();
-                            let result_text = skill_lines.join("\n");
                             info!(
-                                "✅ Received LLM tool_calls ({} calls), formatted as SKILL: \
-                                 lines, latency={}ms, tokens={}/{}",
+                                "✅ Received LLM tool_calls ({} calls), latency={}ms, tokens={}/{}",
                                 tool_calls.len(),
                                 latency_ms,
                                 input_tokens,
                                 output_tokens
                             );
-                            return Ok(result_text);
+                            return Ok(ChatTurnResponse {
+                                content: choice.message.text_content(),
+                                tool_calls: tool_calls.clone(),
+                            });
                         }
                     }
 
@@ -648,10 +678,13 @@ impl LlmService {
                         input_tokens,
                         output_tokens
                     );
-                    return Ok(content);
+                    return Ok(ChatTurnResponse {
+                        content,
+                        tool_calls: Vec::new(),
+                    });
                 }
 
-                Ok(String::new())
+                Ok(ChatTurnResponse::default())
             }
             Err(e) => {
                 self.metrics.record_failure();

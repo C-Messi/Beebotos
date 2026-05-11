@@ -20,73 +20,118 @@ use crate::error::AppError;
 /// using the gateway's own LlmService.
 pub struct GatewayLLMInterface {
     llm_service: Arc<crate::services::llm_service::LlmService>,
+    react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
 }
 
 impl GatewayLLMInterface {
     pub fn new(llm_service: Arc<crate::services::llm_service::LlmService>) -> Self {
-        Self { llm_service }
+        Self {
+            llm_service,
+            react_trace_sink: None,
+        }
     }
-}
 
-#[async_trait]
-impl beebotos_agents::communication::LLMCallInterface for GatewayLLMInterface {
-    async fn call_llm(
-        &self,
-        messages: Vec<beebotos_agents::communication::Message>,
-        _context: Option<std::collections::HashMap<String, String>>,
-    ) -> beebotos_agents::error::Result<String> {
-        use beebotos_agents::llm::Message as LLMMessage;
+    pub fn with_react_trace_sink(
+        mut self,
+        sink: Arc<dyn beebotos_agents::ReActTraceSink>,
+    ) -> Self {
+        self.react_trace_sink = Some(sink);
+        self
+    }
 
-        // 🆕 FIX: 避免 double-flattening，保留 system/user/assistant 角色分离
+    fn convert_messages(
+        messages: &[beebotos_agents::communication::Message],
+    ) -> Vec<beebotos_agents::llm::Message> {
+        use beebotos_agents::llm::{Content, Message as LLMMessage, Role};
+
         let mut system_parts = Vec::new();
         let mut llm_messages = Vec::new();
 
         for (idx, msg) in messages.iter().enumerate() {
             let content = msg.content.trim();
-            if idx == 0 {
-                // 第一条消息通常是 agent persona，放入 system
-                system_parts.push(content.to_string());
-            } else if content.starts_with("[系统提示")
-                || content.starts_with("以下是与当前对话相关的历史记忆")
-            {
-                system_parts.push(content.to_string());
-            } else if let Some(rest) = content.strip_prefix("用户:") {
-                llm_messages.push(LLMMessage::user(rest.trim().to_string()));
-            } else if let Some(rest) = content.strip_prefix("助手:") {
-                let trimmed = rest.trim();
-                if !trimmed.is_empty() {
-                    llm_messages.push(LLMMessage::assistant(trimmed.to_string()));
+            let role = msg.metadata.get("role").map(|s| s.as_str());
+
+            match role {
+                Some("system") => system_parts.push(content.to_string()),
+                Some("assistant") => {
+                    let mut out = LLMMessage::assistant(content.to_string());
+                    if let Some(tool_calls_json) = msg.metadata.get("tool_calls_json") {
+                        if let Ok(tool_calls) = serde_json::from_str(tool_calls_json) {
+                            out = out.with_tool_calls(tool_calls);
+                        }
+                    }
+                    llm_messages.push(out);
                 }
-            } else if let Some(rest) = content.strip_prefix("系统:") {
-                system_parts.push(rest.trim().to_string());
-            } else {
-                // 默认作为 user message
-                llm_messages.push(LLMMessage::user(content.to_string()));
+                Some("tool") => {
+                    llm_messages.push(LLMMessage {
+                        role: Role::Tool,
+                        content: vec![Content::Text {
+                            text: msg.content.clone(),
+                        }],
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: msg.metadata.get("tool_call_id").cloned(),
+                        reasoning_content: None,
+                    });
+                }
+                Some("user") => llm_messages.push(LLMMessage::user(content.to_string())),
+                _ if idx == 0 => system_parts.push(content.to_string()),
+                _ if content.starts_with("[系统提示")
+                    || content.starts_with("以下是与当前对话相关的历史记忆") =>
+                {
+                    system_parts.push(content.to_string())
+                }
+                _ if content.starts_with("用户:") => {
+                    if let Some(rest) = content.strip_prefix("用户:") {
+                        llm_messages.push(LLMMessage::user(rest.trim().to_string()));
+                    }
+                }
+                _ if content.starts_with("助手:") => {
+                    if let Some(rest) = content.strip_prefix("助手:") {
+                        let trimmed = rest.trim();
+                        if !trimmed.is_empty() {
+                            llm_messages.push(LLMMessage::assistant(trimmed.to_string()));
+                        }
+                    }
+                }
+                _ if content.starts_with("系统:") => {
+                    if let Some(rest) = content.strip_prefix("系统:") {
+                        system_parts.push(rest.trim().to_string());
+                    }
+                }
+                _ => llm_messages.push(LLMMessage::user(content.to_string())),
             }
         }
 
-        let final_messages = if !system_parts.is_empty() {
+        if !system_parts.is_empty() {
             let system_text = system_parts.join("\n\n");
-            let mut msgs = vec![LLMMessage::system(system_text)];
-            msgs.extend(llm_messages);
-            msgs
+            let mut final_messages = vec![LLMMessage::system(system_text)];
+            final_messages.extend(llm_messages);
+            final_messages
         } else {
             llm_messages
-        };
+        }
+    }
 
-        // 🆕 FIX: Pass max_tokens override from Agent extra_params to control output
-        // length
-        let max_tokens_override = _context
+    fn max_tokens_from_context(context: &Option<HashMap<String, String>>) -> Option<u32> {
+        context
             .as_ref()
             .and_then(|c| c.get("max_tokens"))
-            .and_then(|t| t.parse::<u32>().ok());
+            .and_then(|t| t.parse::<u32>().ok())
+    }
 
-        // 🆕 FIX: Support model override for fast/cheap tasks (e.g. skill ranking)
-        let model_override = _context.as_ref().and_then(|c| c.get("model")).cloned();
+    fn model_from_context(context: &Option<HashMap<String, String>>) -> Option<String> {
+        context.as_ref().and_then(|c| c.get("model")).cloned()
+    }
 
-        // 🆕 FIX: Support native function calling via tools_json in extra_params
-        // Agent sends Vec<communication::ToolDefinition>, convert to llm::Tool here.
-        let tools: Option<Vec<beebotos_agents::llm::Tool>> = _context
+    fn tool_choice_from_context(context: &Option<HashMap<String, String>>) -> Option<String> {
+        context.as_ref().and_then(|c| c.get("tool_choice")).cloned()
+    }
+
+    fn tools_from_context(
+        context: &Option<HashMap<String, String>>,
+    ) -> Option<Vec<beebotos_agents::llm::Tool>> {
+        context
             .as_ref()
             .and_then(|c| c.get("tools_json"))
             .and_then(|json_str| {
@@ -95,23 +140,102 @@ impl beebotos_agents::communication::LLMCallInterface for GatewayLLMInterface {
                 )
                 .ok()
             })
-            .map(|defs| {
-                defs.into_iter()
-                    .map(|d| beebotos_agents::llm::Tool {
-                        r#type: "function".to_string(),
-                        function: beebotos_agents::llm::FunctionDefinition {
-                            name: d.name,
-                            description: Some(d.description),
-                            parameters: d.parameters,
-                        },
-                    })
-                    .collect()
-            });
+            .map(Self::convert_tools)
+    }
 
-        let tool_choice = _context
-            .as_ref()
-            .and_then(|c| c.get("tool_choice"))
-            .cloned();
+    async fn emit_tool_call_messages(
+        &self,
+        context: &Option<HashMap<String, String>>,
+        tool_calls: &[beebotos_agents::llm::ToolCall],
+    ) {
+        let Some(sink) = &self.react_trace_sink else {
+            return;
+        };
+        let Some(context) = context.as_ref() else {
+            return;
+        };
+        let Some(session_id) = context
+            .get("session_id")
+            .or_else(|| context.get("channel_id"))
+            .cloned()
+        else {
+            return;
+        };
+        let agent_id = context
+            .get("agent_id")
+            .cloned()
+            .unwrap_or_else(|| "gateway".to_string());
+        let run_id = context
+            .get("react_run_id")
+            .cloned()
+            .unwrap_or_else(|| format!("gateway-{}", uuid::Uuid::new_v4()));
+        let round = context
+            .get("react_round")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        let max_rounds = context
+            .get("max_tool_rounds")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(beebotos_agents::clamp_react_max_tool_rounds)
+            .unwrap_or(beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS);
+
+        for tool_call in tool_calls {
+            let event = beebotos_agents::ReActTraceEvent::new(
+                run_id.clone(),
+                session_id.clone(),
+                agent_id.clone(),
+                round,
+                max_rounds,
+                beebotos_agents::ReActTracePhase::AssistantToolCall,
+            )
+            .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+            .with_arguments_preview(&tool_call.function.arguments);
+            if let Err(e) = sink.emit(event).await {
+                warn!("Failed to emit LLM tool_call message: {}", e);
+            }
+        }
+    }
+
+    fn convert_tools(
+        defs: Vec<beebotos_agents::communication::ToolDefinition>,
+    ) -> Vec<beebotos_agents::llm::Tool> {
+        defs.into_iter()
+            .map(|d| beebotos_agents::llm::Tool {
+                r#type: "function".to_string(),
+                function: beebotos_agents::llm::FunctionDefinition {
+                    name: d.name,
+                    description: Some(d.description),
+                    parameters: d.parameters,
+                },
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl beebotos_agents::communication::LLMCallInterface for GatewayLLMInterface {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
+    async fn call_llm(
+        &self,
+        messages: Vec<beebotos_agents::communication::Message>,
+        _context: Option<std::collections::HashMap<String, String>>,
+    ) -> beebotos_agents::error::Result<String> {
+        let final_messages = Self::convert_messages(&messages);
+
+        // 🆕 FIX: Pass max_tokens override from Agent extra_params to control output
+        // length
+        let max_tokens_override = Self::max_tokens_from_context(&_context);
+
+        // 🆕 FIX: Support model override for fast/cheap tasks (e.g. skill ranking)
+        let model_override = Self::model_from_context(&_context);
+
+        // 🆕 FIX: Support native function calling via tools_json in extra_params
+        // Agent sends Vec<communication::ToolDefinition>, convert to llm::Tool here.
+        let tools = Self::tools_from_context(&_context);
+        let tool_choice = Self::tool_choice_from_context(&_context);
 
         self.llm_service
             .chat(
@@ -125,6 +249,42 @@ impl beebotos_agents::communication::LLMCallInterface for GatewayLLMInterface {
             .map_err(|e| {
                 beebotos_agents::error::AgentError::Execution(format!("LLM call failed: {}", e))
             })
+    }
+
+    async fn call_llm_tool_turn(
+        &self,
+        messages: Vec<beebotos_agents::communication::Message>,
+        tools: Vec<beebotos_agents::communication::ToolDefinition>,
+        context: Option<HashMap<String, String>>,
+    ) -> beebotos_agents::error::Result<beebotos_agents::communication::ToolAwareResponse> {
+        let final_messages = Self::convert_messages(&messages);
+        let llm_tools = Self::convert_tools(tools);
+        let max_tokens_override = Self::max_tokens_from_context(&context);
+        let model_override = Self::model_from_context(&context);
+        let tool_choice = Self::tool_choice_from_context(&context);
+
+        let turn = self
+            .llm_service
+            .chat_turn(
+                final_messages,
+                max_tokens_override,
+                Some(llm_tools),
+                tool_choice,
+                model_override,
+            )
+            .await
+            .map_err(|e| {
+                beebotos_agents::error::AgentError::Execution(format!("LLM call failed: {}", e))
+            })?;
+
+        if !turn.tool_calls.is_empty() {
+            self.emit_tool_call_messages(&context, &turn.tool_calls).await;
+        }
+
+        Ok(beebotos_agents::communication::ToolAwareResponse {
+            content: turn.content,
+            tool_calls: turn.tool_calls,
+        })
     }
 
     async fn call_llm_stream(
@@ -161,6 +321,9 @@ impl AgentInstance {
         llm_service: Arc<crate::services::llm_service::LlmService>,
         memory_system: Option<Arc<beebotos_agents::memory::UnifiedMemorySystem>>,
         skill_registry: Option<Arc<beebotos_agents::skills::SkillRegistry>>,
+        mcp_manager: Option<Arc<beebotos_agents::mcp::MCPManager>>,
+        max_tool_rounds: u32,
+        react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
     ) -> Result<Self, beebotos_agents::error::AgentError> {
         let agent_config = beebotos_agents::AgentConfig {
             id: agent_id.to_string(),
@@ -198,7 +361,10 @@ impl AgentInstance {
             intent_confidence_threshold: Some(0.7),
         };
 
-        let mut agent = beebotos_agents::Agent::new(agent_config);
+        let mut agent = beebotos_agents::Agent::new(agent_config).with_max_rounds(max_tool_rounds);
+        if let Some(sink) = react_trace_sink.clone() {
+            agent = agent.with_react_trace_sink(sink);
+        }
 
         // Attach kernel WASM sandbox if available
         if let Some(ref kernel) = kernel {
@@ -214,6 +380,11 @@ impl AgentInstance {
         // Attach skill registry (use externally provided one if available)
         if let Some(registry) = skill_registry {
             agent = agent.with_skill_registry(registry);
+        }
+
+        if let Some(manager) = mcp_manager {
+            agent = agent.with_mcp(manager);
+            info!("Agent MCP manager attached for agent {}", agent_id);
         }
 
         // Attach wallet if blockchain is enabled and a mnemonic is provided
@@ -247,8 +418,12 @@ impl AgentInstance {
         }
 
         // Attach LLM interface
+        let mut gateway_llm_interface = GatewayLLMInterface::new(llm_service);
+        if let Some(sink) = react_trace_sink.clone() {
+            gateway_llm_interface = gateway_llm_interface.with_react_trace_sink(sink);
+        }
         let llm_interface: Arc<dyn beebotos_agents::communication::LLMCallInterface> =
-            Arc::new(GatewayLLMInterface::new(llm_service));
+            Arc::new(gateway_llm_interface);
         agent = agent.with_llm_interface(llm_interface);
 
         // Initialize the agent
@@ -295,6 +470,12 @@ pub struct AgentRuntimeManager {
     memory_system: Option<Arc<beebotos_agents::memory::UnifiedMemorySystem>>,
     /// Skill registry for agent skill execution
     skill_registry: Option<Arc<beebotos_agents::skills::SkillRegistry>>,
+    /// MCP manager for MCP-backed skills and tool calls
+    mcp_manager: Option<Arc<beebotos_agents::mcp::MCPManager>>,
+    /// Maximum native tool/ReAct loop rounds.
+    max_tool_rounds: u32,
+    /// Optional sink for live ReAct/tool trace events.
+    react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
 }
 
 impl AgentRuntimeManager {
@@ -307,6 +488,8 @@ impl AgentRuntimeManager {
         llm_service: Arc<crate::services::llm_service::LlmService>,
         memory_system: Option<Arc<beebotos_agents::memory::UnifiedMemorySystem>>,
         skill_registry: Option<Arc<beebotos_agents::skills::SkillRegistry>>,
+        mcp_manager: Option<Arc<beebotos_agents::mcp::MCPManager>>,
+        max_tool_rounds: u32,
     ) -> Self {
         Self {
             kernel,
@@ -315,7 +498,18 @@ impl AgentRuntimeManager {
             llm_service,
             memory_system,
             skill_registry,
+            mcp_manager,
+            max_tool_rounds: beebotos_agents::clamp_react_max_tool_rounds(max_tool_rounds),
+            react_trace_sink: None,
         }
+    }
+
+    pub fn with_react_trace_sink(
+        mut self,
+        sink: Arc<dyn beebotos_agents::ReActTraceSink>,
+    ) -> Self {
+        self.react_trace_sink = Some(sink);
+        self
     }
 
     /// Create a new runtime manager with a default state manager and shared LLM
@@ -326,6 +520,8 @@ impl AgentRuntimeManager {
         llm_service: Arc<crate::services::llm_service::LlmService>,
         memory_system: Option<Arc<beebotos_agents::memory::UnifiedMemorySystem>>,
         skill_registry: Option<Arc<beebotos_agents::skills::SkillRegistry>>,
+        mcp_manager: Option<Arc<beebotos_agents::mcp::MCPManager>>,
+        max_tool_rounds: u32,
     ) -> Result<Self, crate::error::AppError> {
         let state_manager = Arc::new(beebotos_agents::AgentStateManager::new(None));
         Ok(Self::new(
@@ -335,6 +531,8 @@ impl AgentRuntimeManager {
             llm_service,
             memory_system,
             skill_registry,
+            mcp_manager,
+            max_tool_rounds,
         ))
     }
 
@@ -397,6 +595,9 @@ impl AgentRuntimeManager {
             self.llm_service.clone(),
             self.memory_system.clone(),
             self.skill_registry.clone(),
+            self.mcp_manager.clone(),
+            self.max_tool_rounds,
+            self.react_trace_sink.clone(),
         )
         .await
         .map_err(|e| {

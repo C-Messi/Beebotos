@@ -201,18 +201,26 @@ pub async fn install_skill(
     // Check if already installed
     let skill_dir = get_skill_install_path(&metadata.id);
     if skill_dir.exists() {
+        if is_complete_skill_install(&skill_dir) {
+            warn!(
+                "Skill {} is already installed at {:?}",
+                metadata.id, skill_dir
+            );
+            return Ok(Json(InstallSkillResponse {
+                success: true,
+                skill_id: metadata.id,
+                name: metadata.name,
+                version: metadata.version,
+                message: "Skill is already installed".to_string(),
+                installed_path: skill_dir.to_string_lossy().to_string(),
+            }));
+        }
+
         warn!(
-            "Skill {} is already installed at {:?}",
+            "Skill {} has an incomplete install at {:?}; retrying full package install",
             metadata.id, skill_dir
         );
-        return Ok(Json(InstallSkillResponse {
-            success: true,
-            skill_id: metadata.id,
-            name: metadata.name,
-            version: metadata.version,
-            message: "Skill is already installed".to_string(),
-            installed_path: skill_dir.to_string_lossy().to_string(),
-        }));
+        remove_metadata_only_manifest(&skill_dir).await;
     }
 
     // Download skill package (may be optional for metadata-only hubs)
@@ -906,7 +914,7 @@ pub async fn hub_health() -> Result<Json<serde_json::Value>, GatewayError> {
     Ok(Json(serde_json::json!({
         "clawhub": {
             "status": if clawhub_healthy { "healthy" } else { "unhealthy" },
-            "url": std::env::var("CLAWHUB_URL").unwrap_or_else(|_| "https://clawhub.ai/api/v1".to_string()),
+            "url": std::env::var("CLAWHUB_URL").unwrap_or_else(|_| "https://wry-manatee-359.convex.site/api/v1".to_string()),
         },
         "beehub": {
             "status": if beehub_healthy { "healthy" } else { "unhealthy" },
@@ -932,6 +940,21 @@ pub fn get_skills_base_dir() -> std::path::PathBuf {
 /// Check if skill is installed
 fn is_skill_installed(skill_id: &str) -> bool {
     get_skill_install_path(skill_id).exists()
+}
+
+fn is_complete_skill_install(skill_dir: &std::path::Path) -> bool {
+    skill_dir.join("SKILL.md").is_file() || skill_dir.join("skill.wasm").is_file()
+}
+
+async fn remove_metadata_only_manifest(skill_dir: &std::path::Path) {
+    let manifest_path = skill_dir.join("skill.yaml");
+    let Ok(content) = tokio::fs::read_to_string(&manifest_path).await else {
+        return;
+    };
+
+    if content.contains("entry_point: null") || content.contains("source_hub:") {
+        let _ = tokio::fs::remove_file(manifest_path).await;
+    }
 }
 
 /// Install skill metadata-only stub (no WASM package available from hub)
@@ -992,28 +1015,11 @@ async fn install_skill_package(
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Failed to read zip entry {}: {}", i, e))?;
-            let entry_name = entry.name();
-
-            // ZIP Slip protection: reject paths containing ".." or absolute paths
-            if entry_name.contains("..")
-                || entry_name.starts_with('/')
-                || entry_name.starts_with('\\')
-            {
-                return Err(format!("ZIP Slip attack detected in entry: {}", entry_name));
-            }
-
-            let out_path = skill_dir_clone.join(entry_name);
-            // Ensure the resolved path is still inside skill_dir
-            let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
-            let canonical_skill = skill_dir_clone
-                .canonicalize()
-                .unwrap_or_else(|_| skill_dir_clone.clone());
-            if !canonical_out.starts_with(&canonical_skill) {
-                return Err(format!(
-                    "ZIP entry escapes target directory: {}",
-                    entry_name
-                ));
-            }
+            let entry_name = entry.name().to_string();
+            let enclosed_name = entry
+                .enclosed_name()
+                .ok_or_else(|| format!("ZIP entry escapes target directory: {}", entry_name))?;
+            let out_path = skill_dir_clone.join(enclosed_name);
 
             if entry.is_dir() {
                 std::fs::create_dir_all(&out_path).map_err(|e| {

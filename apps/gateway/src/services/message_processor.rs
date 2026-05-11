@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::clients::ClawHubClient;
 use crate::error::GatewayError;
 use crate::services::agent_resolver::AgentResolver;
+use crate::services::cron_response;
 use crate::services::llm_service::LlmService;
 use crate::services::webchat_service::WebchatService;
 
@@ -44,6 +45,8 @@ pub struct MessageProcessor {
         Option<Arc<tokio::sync::RwLock<beebotos_agents::workflow::WorkflowRegistry>>>,
     /// ClawHub 客户端（技能市场）
     clawhub_client: Option<ClawHubClient>,
+    /// ReAct/tool trace sink for WebChat-visible gateway-side tool activity
+    react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
 }
 
 impl MessageProcessor {
@@ -58,6 +61,7 @@ impl MessageProcessor {
             Arc<tokio::sync::RwLock<beebotos_agents::workflow::WorkflowRegistry>>,
         >,
         clawhub_client: Option<ClawHubClient>,
+        react_trace_sink: Option<Arc<dyn beebotos_agents::ReActTraceSink>>,
     ) -> Self {
         Self {
             deduplicator: Arc::new(MessageDeduplicator::default()),
@@ -70,6 +74,103 @@ impl MessageProcessor {
             skill_registry,
             workflow_registry,
             clawhub_client,
+            react_trace_sink,
+        }
+    }
+
+    async fn emit_gateway_tool_trace(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        phase: beebotos_agents::ReActTracePhase,
+        tool_name: &str,
+        arguments_preview: Option<String>,
+        content_preview: Option<String>,
+    ) {
+        let Some(sink) = &self.react_trace_sink else {
+            return;
+        };
+        let mut event = beebotos_agents::ReActTraceEvent::new(
+            run_id.to_string(),
+            session_id.to_string(),
+            agent_id.to_string(),
+            1,
+            1,
+            phase,
+        )
+        .with_tool(tool_name.to_string(), format!("gateway:{}", tool_name));
+
+        if let Some(arguments_preview) = arguments_preview {
+            event = event.with_arguments_preview(arguments_preview);
+        }
+        if let Some(content_preview) = content_preview {
+            event = event.with_content_preview(content_preview);
+        }
+        if matches!(event.phase, beebotos_agents::ReActTracePhase::ToolError) {
+            event = event.error();
+        }
+
+        if let Err(e) = sink.emit(event).await {
+            warn!("Failed to emit gateway tool trace: {}", e);
+        }
+    }
+
+    async fn trace_gateway_tool_call<F>(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        call: F,
+    ) -> Option<String>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        let run_id = format!("gateway-{}", Uuid::new_v4());
+        let arguments_preview = arguments.to_string();
+
+        self.emit_gateway_tool_trace(
+            &run_id,
+            session_id,
+            agent_id,
+            beebotos_agents::ReActTracePhase::ToolStarted,
+            tool_name,
+            Some(arguments_preview.clone()),
+            None,
+        )
+        .await;
+
+        match call.await {
+            Some(output) => {
+                self.emit_gateway_tool_trace(
+                    &run_id,
+                    session_id,
+                    agent_id,
+                    beebotos_agents::ReActTracePhase::ToolResult,
+                    tool_name,
+                    Some(arguments_preview),
+                    Some(output.clone()),
+                )
+                .await;
+                Some(output)
+            }
+            None => {
+                self.emit_gateway_tool_trace(
+                    &run_id,
+                    session_id,
+                    agent_id,
+                    beebotos_agents::ReActTracePhase::ToolError,
+                    tool_name,
+                    Some(arguments_preview),
+                    Some(beebotos_agents::format_tool_error(
+                        tool_name,
+                        "tool returned no result",
+                    )),
+                )
+                .await;
+                None
+            }
         }
     }
 
@@ -336,6 +437,9 @@ impl MessageProcessor {
         let llm_response = self
             .call_llm_with_context(&message, &history, &images, &memory_context)
             .await?;
+        if let Some(response_id) = message.metadata.get("cron_response_id") {
+            let _ = cron_response::complete(response_id, llm_response.clone()).await;
+        }
 
         // 7. 添加助手回复到会话历史
         self.session_manager
@@ -497,6 +601,9 @@ impl MessageProcessor {
 
         if !has_skills && reply.ends_with("本机可用的技能：\n\n") {
             reply.push_str("暂无已注册的技能。");
+        }
+        if let Some(response_id) = original_message.metadata.get("cron_response_id") {
+            let _ = cron_response::complete(response_id, reply.clone()).await;
         }
 
         // 添加用户消息到历史
@@ -804,6 +911,9 @@ impl MessageProcessor {
                 "🧠 P2 FAST PATH: Memory direct answer, skipping Agent/LLM for '{}'",
                 content.chars().take(40).collect::<String>()
             );
+            if let Some(response_id) = message.metadata.get("cron_response_id") {
+                let _ = cron_response::complete(response_id, answer.clone()).await;
+            }
             // 更新会话历史
             self.session_manager
                 .add_message(&session.id, "assistant", &answer, false, vec![])
@@ -845,7 +955,7 @@ impl MessageProcessor {
             "platform": platform.to_string(),
             "channel_id": channel_id,
             "user_id": user_id,
-            "session_id": session.id,
+            "session_id": db_session_id,
             "metadata": message.metadata,
             "memory_context": memory_context,
         });
@@ -867,7 +977,19 @@ impl MessageProcessor {
                 // task_input
                 if skill_name.to_lowercase().contains("weather") {
                     if let Some(city) = Self::extract_city_from_weather_query(&content) {
-                        if let Some(weather_data) = Self::fetch_weather_data(&city).await {
+                        if let Some(weather_data) = self
+                            .trace_gateway_tool_call(
+                            &db_session_id,
+                            &agent_id,
+                                "fetch_weather_data",
+                                serde_json::json!({
+                                    "city": city,
+                                    "provider": "wttr.in"
+                                }),
+                                Self::fetch_weather_data(&city),
+                            )
+                            .await
+                        {
                             obj.insert("weather_data".to_string(), serde_json::json!(weather_data));
                             info!("🌤️ Injected weather data for '{}' into task input", city);
                         }
@@ -900,6 +1022,7 @@ impl MessageProcessor {
             skill_registry: self.skill_registry.as_ref().map(Arc::clone),
             workflow_registry: self.workflow_registry.as_ref().map(Arc::clone),
             clawhub_client: self.clawhub_client.clone(),
+            react_trace_sink: self.react_trace_sink.as_ref().map(Arc::clone),
         });
         let session_id = session.id.clone();
         let db_session_id_bg = db_session_id.clone();
@@ -908,6 +1031,7 @@ impl MessageProcessor {
         let channel_id_bg = channel_id.to_string();
         let agent_id_bg = agent_id.clone();
         let message_bg = message.clone();
+        let cron_response_id = message.metadata.get("cron_response_id").cloned();
         let platform_bg = platform;
         let agent_runtime_bg = Arc::clone(&agent_runtime);
 
@@ -944,6 +1068,9 @@ impl MessageProcessor {
                 start.elapsed().as_millis(),
                 llm_response.chars().take(100).collect::<String>()
             );
+            if let Some(ref response_id) = cron_response_id {
+                let _ = cron_response::complete(response_id, llm_response.clone()).await;
+            }
 
             // 更新会话历史
             let _ = processor

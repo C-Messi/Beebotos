@@ -216,6 +216,9 @@ fn default_system_prompt() -> String {
 fn default_request_timeout() -> u64 {
     90
 }
+fn default_react_max_tool_rounds() -> u32 {
+    beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS
+}
 fn default_media_storage_path() -> String {
     "./data/media".to_string()
 }
@@ -357,7 +360,7 @@ impl std::fmt::Debug for JwtConfig {
 }
 
 /// Models/LLM configuration
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelsConfig {
     #[serde(default = "default_default_provider")]
     pub default_provider: String,
@@ -371,8 +374,25 @@ pub struct ModelsConfig {
     pub system_prompt: String,
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
+    #[serde(default = "default_react_max_tool_rounds")]
+    pub react_max_tool_rounds: u32,
     #[serde(flatten)]
     pub providers: HashMap<String, ModelProviderConfig>,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: default_default_provider(),
+            fallback_chain: Vec::new(),
+            cost_optimization: false,
+            max_tokens: default_max_tokens(),
+            system_prompt: default_system_prompt(),
+            request_timeout: default_request_timeout(),
+            react_max_tool_rounds: default_react_max_tool_rounds(),
+            providers: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -931,6 +951,7 @@ mod tests {
                 cost_optimization: false,
                 max_tokens: 4096,
                 system_prompt: "You are a helpful assistant.".to_string(),
+                react_max_tool_rounds: default_react_max_tool_rounds(),
                 providers: {
                     let mut map = HashMap::new();
                     map.insert(
@@ -1020,6 +1041,45 @@ mod tests {
         };
 
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_react_max_tool_rounds_default_and_env_override() {
+        let default_config: BeeBotOSConfig = Config::builder()
+            .add_source(File::from_str("", config::FileFormat::Toml).required(false))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            default_config.models.react_max_tool_rounds,
+            beebotos_agents::DEFAULT_REACT_MAX_TOOL_ROUNDS
+        );
+
+        let previous = std::env::var("BEE__MODELS__REACT_MAX_TOOL_ROUNDS").ok();
+        std::env::set_var("BEE__MODELS__REACT_MAX_TOOL_ROUNDS", "99");
+        let env_config: BeeBotOSConfig = Config::builder()
+            .add_source(File::from_str("", config::FileFormat::Toml).required(false))
+            .add_source(
+                Environment::with_prefix("BEE")
+                    .separator("__")
+                    .try_parsing(true),
+            )
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+
+        match previous {
+            Some(value) => std::env::set_var("BEE__MODELS__REACT_MAX_TOOL_ROUNDS", value),
+            None => std::env::remove_var("BEE__MODELS__REACT_MAX_TOOL_ROUNDS"),
+        }
+
+        assert_eq!(env_config.models.react_max_tool_rounds, 99);
+        assert_eq!(
+            beebotos_agents::clamp_react_max_tool_rounds(env_config.models.react_max_tool_rounds),
+            beebotos_agents::MAX_REACT_TOOL_ROUNDS_LIMIT
+        );
     }
 }
 

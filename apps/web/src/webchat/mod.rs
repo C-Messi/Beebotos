@@ -29,6 +29,48 @@ pub struct ChatMessage {
     pub token_usage: Option<TokenUsage>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReactTraceEvent {
+    pub run_id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub round: u32,
+    pub max_rounds: u32,
+    pub phase: ReactTracePhase,
+    pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub arguments_preview: Option<String>,
+    pub content_preview: Option<String>,
+    pub is_error: bool,
+    pub timestamp: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactTracePhase {
+    LoopStarted,
+    AssistantToolCall,
+    ToolStarted,
+    ToolResult,
+    ToolError,
+    FinalAnswer,
+    LoopLimitReached,
+}
+
+impl ReactTracePhase {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ReactTracePhase::LoopStarted => "started",
+            ReactTracePhase::AssistantToolCall => "tool call",
+            ReactTracePhase::ToolStarted => "running",
+            ReactTracePhase::ToolResult => "result",
+            ReactTracePhase::ToolError => "error",
+            ReactTracePhase::FinalAnswer => "final",
+            ReactTracePhase::LoopLimitReached => "limit",
+        }
+    }
+}
+
 /// 消息角色
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +93,9 @@ pub struct MessageMetadata {
     pub is_error: bool,
     #[serde(default)]
     pub is_streaming: bool,
+    pub kind: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
     pub model: Option<String>,
     pub latency_ms: Option<u64>,
     #[serde(default)]

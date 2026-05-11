@@ -2,7 +2,10 @@
 
 use leptos::prelude::*;
 
-use crate::webchat::{ChatMessage, ChatSession, SideQuestion, TokenUsage, UsagePanel};
+use crate::webchat::{
+    ChatMessage, ChatSession, ReactTraceEvent, ReactTracePhase, SideQuestion, TokenUsage,
+    UsagePanel,
+};
 
 /// WebChat 状态
 #[derive(Clone, Debug)]
@@ -13,6 +16,8 @@ pub struct WebchatState {
     pub sessions: RwSignal<Vec<ChatSession>>,
     /// 当前会话的消息
     pub current_messages: RwSignal<Vec<ChatMessage>>,
+    /// 当前会话实时 ReAct/tool trace
+    pub react_traces: RwSignal<Vec<ReactTraceEvent>>,
     /// 输入框内容
     pub input_content: RwSignal<String>,
     /// 是否正在发送
@@ -37,6 +42,7 @@ impl WebchatState {
             current_session_id: RwSignal::new(None),
             sessions: RwSignal::new(Vec::new()),
             current_messages: RwSignal::new(Vec::new()),
+            react_traces: RwSignal::new(Vec::new()),
             input_content: RwSignal::new(String::new()),
             is_sending: RwSignal::new(false),
             is_streaming: RwSignal::new(false),
@@ -57,12 +63,14 @@ impl WebchatState {
     pub fn select_session(&self, id: impl Into<String>) {
         self.current_session_id.set(Some(id.into()));
         self.current_messages.set(Vec::new());
+        self.react_traces.set(Vec::new());
     }
 
     /// 清除选中的会话
     pub fn clear_session(&self) {
         self.current_session_id.set(None);
         self.current_messages.set(Vec::new());
+        self.react_traces.set(Vec::new());
     }
 
     /// 设置输入内容
@@ -83,6 +91,74 @@ impl WebchatState {
             self.message_cache.update(|cache| {
                 cache.entry(session_id).or_default().push(message);
             });
+        }
+    }
+
+    pub fn add_react_trace(&self, event: ReactTraceEvent) {
+        let Some(current_session_id) = self.current_session_id.get() else {
+            return;
+        };
+        if current_session_id != event.session_id {
+            web_sys::console::warn_1(
+                &format!(
+                    "[webchat] ignored react_trace for session {}, current session {}",
+                    event.session_id, current_session_id
+                )
+                .into(),
+            );
+            return;
+        }
+
+        let phase = event.phase.clone();
+        if matches!(phase, ReactTracePhase::AssistantToolCall) && event.tool_name.is_some() {
+            self.add_message(Self::tool_call_message(&event));
+        }
+
+        self.react_traces.update(|events| {
+            events.push(event);
+            if events.len() > 80 {
+                let excess = events.len() - 80;
+                events.drain(0..excess);
+            }
+        });
+
+        match phase {
+            ReactTracePhase::LoopStarted
+            | ReactTracePhase::AssistantToolCall
+            | ReactTracePhase::ToolStarted => self.is_streaming.set(true),
+            ReactTracePhase::FinalAnswer | ReactTracePhase::LoopLimitReached => {
+                self.is_streaming.set(false)
+            }
+            ReactTracePhase::ToolResult | ReactTracePhase::ToolError => {}
+        }
+    }
+
+    fn tool_call_message(event: &ReactTraceEvent) -> ChatMessage {
+        let tool_name = event.tool_name.as_deref().unwrap_or("tool");
+        let arguments = event
+            .arguments_preview
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\n{}", s))
+            .unwrap_or_default();
+        ChatMessage {
+            id: format!(
+                "tool-call:{}:{}",
+                event.run_id,
+                event.tool_call_id.clone().unwrap_or_default()
+            ),
+            role: crate::webchat::MessageRole::Assistant,
+            content: format!("Tool call: {}{}", tool_name, arguments),
+            timestamp: event.timestamp.clone(),
+            attachments: vec![],
+            metadata: crate::webchat::MessageMetadata {
+                is_streaming: true,
+                kind: Some("tool_call".to_string()),
+                tool_name: event.tool_name.clone(),
+                tool_call_id: event.tool_call_id.clone(),
+                ..Default::default()
+            },
+            token_usage: None,
         }
     }
 

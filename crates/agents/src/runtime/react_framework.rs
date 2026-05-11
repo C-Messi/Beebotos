@@ -52,7 +52,7 @@ pub struct ReActConfig {
 impl Default for ReActConfig {
     fn default() -> Self {
         Self {
-            max_steps: 10,
+            max_steps: crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS as usize,
             enable_reflection: true,
             reasoning_temperature: 0.7,
             stop_phrases: vec![
@@ -523,7 +523,10 @@ mod tests {
     #[test]
     fn test_react_config_default() {
         let config = ReActConfig::default();
-        assert_eq!(config.max_steps, 10);
+        assert_eq!(
+            config.max_steps,
+            crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS as usize
+        );
         assert!(config.enable_reflection);
         assert_eq!(config.max_tool_retries, 3);
     }

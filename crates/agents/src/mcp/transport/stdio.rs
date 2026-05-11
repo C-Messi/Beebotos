@@ -52,6 +52,23 @@ pub struct StdioTransport {
     connected: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn expand_env_value(value: &str) -> Option<String> {
+    if let Some(name) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        return std::env::var(name).ok().filter(|value| !value.is_empty());
+    }
+
+    if let Some(name) = value.strip_prefix('$') {
+        if !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+            return std::env::var(name).ok().filter(|value| !value.is_empty());
+        }
+    }
+
+    Some(value.to_string())
+}
+
 impl StdioTransport {
     /// Create a new stdio transport (does not spawn the process yet).
     ///
@@ -90,7 +107,9 @@ impl StdioTransport {
 
         // Set environment variables
         for (key, value) in &self.config.env {
-            cmd.env(key, value);
+            if let Some(value) = expand_env_value(value) {
+                cmd.env(key, value);
+            }
         }
 
         // Set working directory if specified

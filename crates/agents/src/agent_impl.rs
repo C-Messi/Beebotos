@@ -6,11 +6,12 @@
 //! execution.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
-use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use crate::device::{AppLifecycle, Device, DeviceAutomation};
@@ -89,9 +90,1378 @@ pub struct Agent {
     pub(crate) skill_feedback_collector: Option<crate::skills::feedback::SkillImprovementEngine>,
     // 🆕 PHASE 5: Evolution scheduler for three-layer co-evolution orchestration
     pub(crate) evolution_scheduler: Option<crate::evolution::scheduler::EvolutionScheduler>,
+    // OpenClaw-style ReAct: optional sink for real-time tool loop feedback.
+    pub(crate) react_trace_sink: Option<Arc<dyn crate::react_trace::ReActTraceSink>>,
+    // OpenClaw-style ReAct: session-scoped skill context activated by the LLM.
+    pub(crate) active_skill_contexts: Arc<RwLock<HashMap<String, Vec<String>>>>,
+}
+
+struct TextSkillObservation {
+    skill_id: String,
+    arguments: String,
+    output: String,
+    success: bool,
 }
 
 impl Agent {
+    fn workspace_dir(&self) -> PathBuf {
+        if let Ok(path) = std::env::var("BEEBOTOS_WORKSPACE") {
+            let path = PathBuf::from(path);
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+
+        let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let Some(root) = Self::find_workspace_root(&current) {
+            return root.join("data").join("workspace");
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest_dir
+            .ancestors()
+            .nth(2)
+            .map(|root| root.join("data").join("workspace"))
+            .unwrap_or(current)
+    }
+
+    fn workspace_dir_display(&self) -> String {
+        self.workspace_dir().display().to_string()
+    }
+
+    fn find_workspace_root(start: &Path) -> Option<PathBuf> {
+        for dir in start.ancestors() {
+            if dir.join("Cargo.toml").is_file()
+                && dir.join("crates").is_dir()
+                && dir.join("apps").is_dir()
+            {
+                return Some(dir.to_path_buf());
+            }
+        }
+        None
+    }
+
+    fn is_builtin_workspace_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "list_dir"
+                | "glob"
+                | "grep"
+                | "exec"
+                | "file_read"
+                | "file_write"
+                | "file_list"
+                | "bash_shell"
+                | "process_exec"
+        )
+    }
+
+    fn is_controlled_workspace_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "write_file" | "edit_file" | "exec" | "file_write" | "bash_shell" | "process_exec"
+        )
+    }
+
+    fn controlled_workspace_tools_enabled(&self) -> bool {
+        std::env::var("BEEBOTOS_ENABLE_CONTROLLED_WORKSPACE_TOOLS")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(false)
+    }
+
+    fn approval_env() -> HashMap<String, String> {
+        let mut env = HashMap::new();
+
+        if let Ok(value) = std::env::var("ALPACA_PAPER_TRADE") {
+            let normalized = value.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                env.insert("ALPACA_PAPER_TRADE".to_string(), normalized);
+            }
+        }
+
+        env
+    }
+
+    fn builtin_workspace_tools(&self) -> Vec<communication::ToolDefinition> {
+        vec![
+            communication::ToolDefinition {
+                name: "read_file".to_string(),
+                description: "Read a UTF-8 text file from the current workspace. Parameters: path \
+                              (string), max_chars (integer, optional)."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path, relative to the workspace unless absolute" },
+                        "max_chars": { "type": "integer", "description": "Maximum characters to return", "default": 12000 }
+                    },
+                    "required": ["path"]
+                }),
+            },
+            communication::ToolDefinition {
+                name: "list_dir".to_string(),
+                description: "List files and directories in the current workspace. Parameters: \
+                              path (string, optional)."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Directory path, relative to the workspace unless absolute", "default": "." }
+                    },
+                    "required": []
+                }),
+            },
+            communication::ToolDefinition {
+                name: "glob".to_string(),
+                description: "Find workspace files whose relative paths match a glob pattern. \
+                              Parameters: pattern (string), path (string, optional), max_results \
+                              (integer, optional)."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Glob pattern such as **/*.rs or Cargo.toml" },
+                        "path": { "type": "string", "description": "Directory to search, relative to the workspace", "default": "." },
+                        "max_results": { "type": "integer", "description": "Maximum matches to return", "default": 200 }
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+            communication::ToolDefinition {
+                name: "grep".to_string(),
+                description: "Search workspace text files with a regular expression. Parameters: \
+                              pattern (string), path (string, optional), include (glob, \
+                              optional), case_sensitive (boolean, optional), max_matches \
+                              (integer, optional)."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Regex pattern to search for" },
+                        "path": { "type": "string", "description": "File or directory to search, relative to the workspace", "default": "." },
+                        "include": { "type": "string", "description": "Optional glob filter such as **/*.rs" },
+                        "case_sensitive": { "type": "boolean", "description": "Whether matching is case-sensitive", "default": true },
+                        "max_matches": { "type": "integer", "description": "Maximum matches to return", "default": 200 }
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+        ]
+    }
+
+    fn web_tools_enabled(&self) -> bool {
+        std::env::var("BEEBOTOS_WEB_TOOLS_ENABLED")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE" | "no" | "NO"))
+            .unwrap_or(true)
+    }
+
+    fn builtin_react_tools(&self) -> Vec<communication::ToolDefinition> {
+        let mut tools = self.builtin_workspace_tools();
+        if self.controlled_workspace_tools_enabled() {
+            tools.extend(self.controlled_workspace_tool_definitions());
+        }
+        tools.push(communication::ToolDefinition {
+            name: "activate_skill".to_string(),
+            description: "Activate a BeeBotOS skill as additional context for this conversation. \
+                          Use this when the skill index suggests a skill is relevant. This does \
+                          not execute the skill; it injects its instructions into future turns."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "skill_id": { "type": "string", "description": "The exact skill id from the skill index" }
+                },
+                "required": ["skill_id"]
+            }),
+        });
+
+        if self.web_tools_enabled() {
+            tools.push(communication::ToolDefinition {
+                name: "web_fetch".to_string(),
+                description: "Fetch a public HTTP/HTTPS URL and return readable text. Local, \
+                              private, and non-web URLs are blocked."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Public HTTP or HTTPS URL to fetch" },
+                        "max_chars": { "type": "integer", "description": "Maximum characters to return", "default": 12000 }
+                    },
+                    "required": ["url"]
+                }),
+            });
+            tools.push(communication::ToolDefinition {
+                name: "web_search".to_string(),
+                description: "Search the web for current information. Defaults to keyless \
+                              DuckDuckGo search when no configured provider is available."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search query" },
+                        "count": { "type": "integer", "description": "Number of results to return", "default": 5 },
+                        "country": { "type": "string", "description": "Optional region/country hint" },
+                        "language": { "type": "string", "description": "Optional language hint" },
+                        "freshness": { "type": "string", "description": "Optional freshness hint: day, week, month, year" }
+                    },
+                    "required": ["query"]
+                }),
+            });
+        }
+
+        tools
+    }
+
+    fn controlled_workspace_tool_definitions(&self) -> Vec<communication::ToolDefinition> {
+        vec![
+            communication::ToolDefinition {
+                name: "write_file".to_string(),
+                description: "Write a UTF-8 text file inside the current workspace. Controlled \
+                              tool: only available when runtime policy enables workspace writes."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path, relative to the workspace unless absolute" },
+                        "content": { "type": "string", "description": "Full file content to write" }
+                    },
+                    "required": ["path", "content"]
+                }),
+            },
+            communication::ToolDefinition {
+                name: "edit_file".to_string(),
+                description: "Replace text in a UTF-8 workspace file. Controlled tool: only \
+                              available when runtime policy enables workspace writes."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path, relative to the workspace unless absolute" },
+                        "old_text": { "type": "string", "description": "Exact text to replace" },
+                        "new_text": { "type": "string", "description": "Replacement text" },
+                        "replace_all": { "type": "boolean", "description": "Replace all matches instead of requiring exactly one match", "default": false }
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }),
+            },
+            communication::ToolDefinition {
+                name: "exec".to_string(),
+                description: "Execute a shell command in the current workspace. Controlled tool: \
+                              only available when runtime policy enables command execution."
+                    .to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to run" },
+                        "working_dir": { "type": "string", "description": "Optional workspace-relative working directory", "default": "." },
+                        "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds", "default": 30000 }
+                    },
+                    "required": ["command"]
+                }),
+            },
+        ]
+    }
+
+    fn resolve_workspace_path(&self, path: &str) -> Result<PathBuf, AgentError> {
+        let workspace = self.workspace_dir();
+        let candidate = PathBuf::from(path);
+        let joined = if candidate.is_absolute() {
+            candidate
+        } else {
+            workspace.join(candidate)
+        };
+        let normalized = Self::normalize_path_without_fs(&joined);
+        let workspace_normalized = Self::normalize_path_without_fs(&workspace);
+        if !normalized.starts_with(&workspace_normalized) {
+            return Err(AgentError::Execution(format!(
+                "Path '{}' escapes workspace root '{}'",
+                path,
+                workspace_normalized.display()
+            )));
+        }
+        Ok(normalized)
+    }
+
+    fn normalize_path_without_fs(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    async fn execute_builtin_workspace_tool(
+        &self,
+        tool_name: &str,
+        params: Option<&HashMap<String, String>>,
+        fallback_input: &str,
+    ) -> Result<String, AgentError> {
+        let canonical_name = match tool_name {
+            "file_read" => "read_file",
+            "file_write" => "write_file",
+            "file_list" => "list_dir",
+            "bash_shell" | "process_exec" => "exec",
+            other => other,
+        };
+        if Self::is_controlled_workspace_tool(canonical_name)
+            && !self.controlled_workspace_tools_enabled()
+        {
+            return Err(AgentError::Execution(format!(
+                "Workspace tool '{}' is controlled and disabled by default",
+                canonical_name
+            )));
+        }
+        let get = |key: &str| params.and_then(|p| p.get(key)).map(|s| s.as_str());
+
+        match canonical_name {
+            "read_file" => {
+                let path = get("path").unwrap_or(fallback_input).trim();
+                if path.is_empty() {
+                    return Err(AgentError::Execution(
+                        "read_file requires a non-empty path".to_string(),
+                    ));
+                }
+                let max_chars = get("max_chars")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(12000);
+                let resolved = self.resolve_workspace_path(path)?;
+                let content = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+                    AgentError::Execution(format!("Failed to read '{}': {}", resolved.display(), e))
+                })?;
+                let truncated: String = content.chars().take(max_chars).collect();
+                let suffix = if truncated.len() < content.len() {
+                    format!(
+                        "\n\n...[truncated, total chars: {}]",
+                        content.chars().count()
+                    )
+                } else {
+                    String::new()
+                };
+                Ok(format!(
+                    "File: {}\n\n{}{}",
+                    resolved.display(),
+                    truncated,
+                    suffix
+                ))
+            }
+            "list_dir" => {
+                let path = get("path").unwrap_or(".").trim();
+                let resolved =
+                    self.resolve_workspace_path(if path.is_empty() { "." } else { path })?;
+                let mut entries = tokio::fs::read_dir(&resolved).await.map_err(|e| {
+                    AgentError::Execution(format!("Failed to list '{}': {}", resolved.display(), e))
+                })?;
+                let mut lines = vec![format!("Directory: {}", resolved.display())];
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let kind = match entry.file_type().await {
+                        Ok(ft) if ft.is_dir() => "dir",
+                        Ok(ft) if ft.is_symlink() => "link",
+                        _ => "file",
+                    };
+                    lines.push(format!("[{}] {}", kind, name));
+                }
+                lines.sort();
+                Ok(lines.join("\n"))
+            }
+            "glob" => {
+                let pattern = get("pattern")
+                    .ok_or_else(|| AgentError::Execution("glob requires pattern".to_string()))?
+                    .trim();
+                if pattern.is_empty() {
+                    return Err(AgentError::Execution(
+                        "glob requires a non-empty pattern".to_string(),
+                    ));
+                }
+                let path = get("path").unwrap_or(".").trim();
+                let max_results = get("max_results")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(200)
+                    .clamp(1, 1000);
+                self.execute_workspace_glob(pattern, path, max_results)
+            }
+            "grep" => {
+                let pattern = get("pattern")
+                    .ok_or_else(|| AgentError::Execution("grep requires pattern".to_string()))?
+                    .trim();
+                if pattern.is_empty() {
+                    return Err(AgentError::Execution(
+                        "grep requires a non-empty pattern".to_string(),
+                    ));
+                }
+                let path = get("path").unwrap_or(".").trim();
+                let include = get("include").map(str::trim).filter(|s| !s.is_empty());
+                let case_sensitive = get("case_sensitive")
+                    .map(|s| !matches!(s, "false" | "0" | "FALSE" | "no" | "NO"))
+                    .unwrap_or(true);
+                let max_matches = get("max_matches")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(200)
+                    .clamp(1, 1000);
+                self.execute_workspace_grep(pattern, path, include, case_sensitive, max_matches)
+            }
+            "write_file" => {
+                let path = get("path")
+                    .ok_or_else(|| AgentError::Execution("write_file requires path".to_string()))?;
+                let content = get("content").ok_or_else(|| {
+                    AgentError::Execution("write_file requires content".to_string())
+                })?;
+                let resolved = self.resolve_workspace_path(path)?;
+                if let Some(parent) = resolved.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        AgentError::Execution(format!(
+                            "Failed to create '{}': {}",
+                            parent.display(),
+                            e
+                        ))
+                    })?;
+                }
+                tokio::fs::write(&resolved, content).await.map_err(|e| {
+                    AgentError::Execution(format!(
+                        "Failed to write '{}': {}",
+                        resolved.display(),
+                        e
+                    ))
+                })?;
+                Ok(format!("Wrote file: {}", resolved.display()))
+            }
+            "edit_file" => {
+                let path = get("path")
+                    .ok_or_else(|| AgentError::Execution("edit_file requires path".to_string()))?;
+                let old_text = get("old_text").ok_or_else(|| {
+                    AgentError::Execution("edit_file requires old_text".to_string())
+                })?;
+                let new_text = get("new_text").ok_or_else(|| {
+                    AgentError::Execution("edit_file requires new_text".to_string())
+                })?;
+                if old_text.is_empty() {
+                    return Err(AgentError::Execution(
+                        "edit_file old_text cannot be empty".to_string(),
+                    ));
+                }
+                let replace_all = get("replace_all")
+                    .map(|s| s == "true" || s == "1")
+                    .unwrap_or(false);
+                let resolved = self.resolve_workspace_path(path)?;
+                let content = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+                    AgentError::Execution(format!("Failed to read '{}': {}", resolved.display(), e))
+                })?;
+                let count = content.matches(old_text).count();
+                if count == 0 {
+                    return Err(AgentError::Execution(format!(
+                        "edit_file could not find old_text in '{}'",
+                        resolved.display()
+                    )));
+                }
+                if !replace_all && count != 1 {
+                    return Err(AgentError::Execution(format!(
+                        "edit_file found {} matches in '{}'; set replace_all=true or provide a \
+                         more specific old_text",
+                        count,
+                        resolved.display()
+                    )));
+                }
+                let updated = if replace_all {
+                    content.replace(old_text, new_text)
+                } else {
+                    content.replacen(old_text, new_text, 1)
+                };
+                tokio::fs::write(&resolved, updated).await.map_err(|e| {
+                    AgentError::Execution(format!(
+                        "Failed to write '{}': {}",
+                        resolved.display(),
+                        e
+                    ))
+                })?;
+                Ok(format!(
+                    "Edited file: {} ({} replacement(s))",
+                    resolved.display(),
+                    if replace_all { count } else { 1 }
+                ))
+            }
+            "exec" => {
+                let command = get("command").unwrap_or(fallback_input).trim();
+                if command.is_empty() {
+                    return Err(AgentError::Execution(
+                        "exec requires a non-empty command".to_string(),
+                    ));
+                }
+                self.validate_workspace_command(command)?;
+                let working_dir = match get("working_dir") {
+                    Some(dir) if !dir.trim().is_empty() => self.resolve_workspace_path(dir)?,
+                    _ => self.workspace_dir(),
+                };
+                let timeout_ms = get("timeout_ms")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(30000);
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(command);
+                cmd.current_dir(&working_dir);
+                cmd.kill_on_drop(true);
+                let output = tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    cmd.output(),
+                )
+                .await
+                .map_err(|_| {
+                    AgentError::Execution(format!(
+                        "Command timed out after {}ms: {}",
+                        timeout_ms, command
+                    ))
+                })?
+                .map_err(|e| AgentError::Execution(format!("Failed to execute command: {}", e)))?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Ok(format!(
+                    "Exit code: {}\nWorking directory: {}\n\nSTDOUT:\n{}\nSTDERR:\n{}",
+                    output.status.code().unwrap_or(-1),
+                    working_dir.display(),
+                    stdout,
+                    stderr
+                ))
+            }
+            _ => Err(AgentError::Execution(format!(
+                "Unknown builtin workspace tool: {}",
+                tool_name
+            ))),
+        }
+    }
+
+    fn validate_workspace_command(&self, command: &str) -> Result<(), AgentError> {
+        let lower = command.to_lowercase();
+        let blocked = [
+            "rm -rf /",
+            "rm -rf /*",
+            ":(){ :|:& };:",
+            "> /dev/sda",
+            "dd if=/dev/zero",
+            "mkfs.",
+        ];
+        for pattern in blocked {
+            if lower.contains(pattern) {
+                return Err(AgentError::Execution(format!(
+                    "Dangerous command pattern blocked: {}",
+                    pattern
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_native_tool_call(
+        &self,
+        tool_call: &crate::llm::ToolCall,
+        tool_name_map: &HashMap<String, String>,
+        input_text: &str,
+        weather_data: &Option<String>,
+    ) -> Result<(String, bool), AgentError> {
+        let tool_name = tool_call.function.name.as_str();
+        let params = Self::parse_tool_arguments(&tool_call.function.arguments)?;
+
+        if Self::is_builtin_workspace_tool(tool_name) {
+            return self
+                .execute_builtin_workspace_tool(tool_name, params.as_ref(), input_text)
+                .await
+                .map(|output| (output, true));
+        }
+
+        let registered = self.resolve_native_skill(tool_name, tool_name_map).await?;
+        let registry = self
+            .skill_registry
+            .as_ref()
+            .ok_or_else(|| AgentError::SkillNotFound(tool_name.to_string()))?;
+        let resolved_id = registered.skill.id.clone();
+        let enriched_input = self.enriched_skill_input(input_text, weather_data);
+        let params_are_empty = params.as_ref().map_or(true, |p| p.is_empty());
+        let skill_input = if params_are_empty {
+            enriched_input.as_str()
+        } else {
+            input_text
+        };
+        let result = self
+            .execute_registered_skill(&registered, skill_input, params)
+            .await;
+
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        let _ = registry.record_usage(&resolved_id).await;
+        let output = if result.success {
+            self.synthesize_skill_output(input_text, &result.output, &resolved_id)
+        } else {
+            Self::recoverable_skill_observation(&resolved_id, &result.output)
+        };
+        Ok((output, result.success))
+    }
+
+    async fn resolve_native_skill(
+        &self,
+        tool_name: &str,
+        tool_name_map: &HashMap<String, String>,
+    ) -> Result<skills::registry::RegisteredSkill, AgentError> {
+        let registry = self
+            .skill_registry
+            .as_ref()
+            .ok_or_else(|| AgentError::SkillNotFound(tool_name.to_string()))?;
+
+        let mut resolved_skill = registry.get(tool_name).await;
+        if resolved_skill.is_none() {
+            if let Some(original_id) = tool_name_map.get(tool_name) {
+                resolved_skill = registry.get(original_id).await;
+            }
+        }
+        if resolved_skill.is_none() && !tool_name.contains(':') && !tool_name.contains('/') {
+            let all_skills = registry.list_all().await;
+            for skill in &all_skills {
+                if skill.skill.id.ends_with(&format!("/{}", tool_name)) {
+                    resolved_skill = Some(skill.clone());
+                    break;
+                }
+            }
+        }
+
+        resolved_skill.ok_or_else(|| AgentError::SkillNotFound(tool_name.to_string()))
+    }
+
+    fn enriched_skill_input(&self, input_text: &str, weather_data: &Option<String>) -> String {
+        let enriched_input = if let Some(weather) = weather_data {
+            if !weather.is_empty() {
+                format!(
+                    "{}\n\n[参考数据] 实时天气：{}\n请基于以上数据回答。",
+                    input_text, weather
+                )
+            } else {
+                input_text.to_string()
+            }
+        } else {
+            input_text.to_string()
+        };
+        enriched_input
+    }
+
+    fn parse_tool_arguments(
+        arguments: &str,
+    ) -> Result<Option<HashMap<String, String>>, AgentError> {
+        if arguments.trim().is_empty() || arguments.trim() == "{}" {
+            return Ok(None);
+        }
+        let map = serde_json::from_str::<HashMap<String, serde_json::Value>>(arguments)
+            .map_err(|e| AgentError::Execution(format!("Invalid tool arguments: {}", e)))?;
+        let string_map = map
+            .into_iter()
+            .map(|(k, v)| {
+                let value = match v {
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    other => other.to_string(),
+                };
+                (k, value)
+            })
+            .collect();
+        Ok(Some(string_map))
+    }
+
+    fn tool_arg<'a>(params: &'a Option<HashMap<String, String>>, key: &str) -> Option<&'a str> {
+        params.as_ref().and_then(|p| p.get(key)).map(|s| s.as_str())
+    }
+
+    fn should_skip_walk_entry(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| {
+                matches!(
+                    name,
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | ".next"
+                        | "dist"
+                        | "build"
+                        | ".cache"
+                        | ".turbo"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn is_probably_binary(bytes: &[u8]) -> bool {
+        bytes.iter().take(1024).any(|b| *b == 0)
+    }
+
+    fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+        fn inner(p: &[u8], t: &[u8]) -> bool {
+            if p.is_empty() {
+                return t.is_empty();
+            }
+            match p[0] {
+                b'*' => {
+                    if p.get(1) == Some(&b'*') {
+                        let rest = &p[2..];
+                        inner(rest, t) || (!t.is_empty() && inner(p, &t[1..]))
+                    } else {
+                        inner(&p[1..], t) || (!t.is_empty() && t[0] != b'/' && inner(p, &t[1..]))
+                    }
+                }
+                b'?' => !t.is_empty() && t[0] != b'/' && inner(&p[1..], &t[1..]),
+                byte => !t.is_empty() && byte == t[0] && inner(&p[1..], &t[1..]),
+            }
+        }
+        inner(pattern.as_bytes(), text.as_bytes())
+    }
+
+    fn collect_workspace_files(
+        &self,
+        root: &Path,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>, AgentError> {
+        let mut files = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            if Self::should_skip_walk_entry(&path) {
+                continue;
+            }
+            if files.len() >= limit {
+                break;
+            }
+            if path.is_file() {
+                files.push(path);
+                continue;
+            }
+            if !path.is_dir() {
+                continue;
+            }
+            let entries = std::fs::read_dir(&path).map_err(|e| {
+                AgentError::Execution(format!("Failed to read '{}': {}", path.display(), e))
+            })?;
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    fn execute_workspace_glob(
+        &self,
+        pattern: &str,
+        path: &str,
+        max_results: usize,
+    ) -> Result<String, AgentError> {
+        let root = self.resolve_workspace_path(if path.is_empty() { "." } else { path })?;
+        let workspace = Self::normalize_path_without_fs(&self.workspace_dir());
+        let files = self.collect_workspace_files(&root, max_results.saturating_mul(20).max(200))?;
+        let mut matches = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&workspace)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if Self::glob_pattern_matches(pattern, &rel)
+                || file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|name| Self::glob_pattern_matches(pattern, name))
+                    .unwrap_or(false)
+            {
+                matches.push(rel);
+                if matches.len() >= max_results {
+                    break;
+                }
+            }
+        }
+
+        if matches.is_empty() {
+            Ok(format!(
+                "No files matched pattern '{}' under {}",
+                pattern,
+                root.display()
+            ))
+        } else {
+            Ok(format!(
+                "Glob: {}\nRoot: {}\nMatches: {}\n\n{}",
+                pattern,
+                root.display(),
+                matches.len(),
+                matches.join("\n")
+            ))
+        }
+    }
+
+    fn execute_workspace_grep(
+        &self,
+        pattern: &str,
+        path: &str,
+        include: Option<&str>,
+        case_sensitive: bool,
+        max_matches: usize,
+    ) -> Result<String, AgentError> {
+        let root = self.resolve_workspace_path(if path.is_empty() { "." } else { path })?;
+        let workspace = Self::normalize_path_without_fs(&self.workspace_dir());
+        let regex_pattern = if case_sensitive {
+            pattern.to_string()
+        } else {
+            format!("(?i){}", pattern)
+        };
+        let re = regex::Regex::new(&regex_pattern)
+            .map_err(|e| AgentError::Execution(format!("Invalid grep regex: {}", e)))?;
+        let files = if root.is_file() {
+            vec![root.clone()]
+        } else {
+            self.collect_workspace_files(&root, max_matches.saturating_mul(50).max(500))?
+        };
+
+        let mut lines = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&workspace)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(include_pattern) = include {
+                if !Self::glob_pattern_matches(include_pattern, &rel)
+                    && !file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|name| Self::glob_pattern_matches(include_pattern, name))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            let bytes = match std::fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            if Self::is_probably_binary(&bytes) {
+                continue;
+            }
+            let content = String::from_utf8_lossy(&bytes);
+            for (idx, line) in content.lines().enumerate() {
+                if re.is_match(line) {
+                    lines.push(format!("{}:{}:{}", rel, idx + 1, line.trim_end()));
+                    if lines.len() >= max_matches {
+                        break;
+                    }
+                }
+            }
+            if lines.len() >= max_matches {
+                break;
+            }
+        }
+
+        if lines.is_empty() {
+            Ok(format!(
+                "No matches for pattern '{}' under {}",
+                pattern,
+                root.display()
+            ))
+        } else {
+            Ok(format!(
+                "Grep: {}\nRoot: {}\nMatches: {}\n\n{}",
+                pattern,
+                root.display(),
+                lines.len(),
+                lines.join("\n")
+            ))
+        }
+    }
+
+    fn is_blocked_web_host(host: &str) -> bool {
+        let lower = host.trim_matches('.').to_lowercase();
+        if matches!(lower.as_str(), "localhost" | "0.0.0.0")
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+        {
+            return true;
+        }
+        if let Ok(ip) = lower.parse::<IpAddr>() {
+            return match ip {
+                IpAddr::V4(v4) => {
+                    v4.is_private()
+                        || v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_broadcast()
+                        || v4.is_documentation()
+                        || v4.octets()[0] == 0
+                }
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
+                }
+            };
+        }
+        false
+    }
+
+    fn validate_public_web_url(raw_url: &str) -> Result<url::Url, AgentError> {
+        let parsed = url::Url::parse(raw_url)
+            .map_err(|e| AgentError::Execution(format!("Invalid URL '{}': {}", raw_url, e)))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(AgentError::Execution(format!(
+                "Blocked non-HTTP URL scheme: {}",
+                parsed.scheme()
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| AgentError::Execution("URL must include a host".to_string()))?;
+        if Self::is_blocked_web_host(host) {
+            return Err(AgentError::Execution(format!(
+                "Blocked local or private web host: {}",
+                host
+            )));
+        }
+        Ok(parsed)
+    }
+
+    fn strip_html_to_text(html: &str) -> String {
+        let mut without_scripts = html.to_string();
+        for tag in ["script", "style", "noscript"] {
+            let pattern = format!(r"(?is)<{0}[^>]*>.*?</{0}>", tag);
+            if let Ok(re) = regex::Regex::new(&pattern) {
+                without_scripts = re.replace_all(&without_scripts, " ").into_owned();
+            }
+        }
+        let without_tags = regex::Regex::new("(?is)<[^>]+>")
+            .map(|re| re.replace_all(&without_scripts, " ").into_owned())
+            .unwrap_or(without_scripts);
+        let decoded = without_tags
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'");
+        regex::Regex::new(r"\s+")
+            .map(|re| re.replace_all(&decoded, " ").trim().to_string())
+            .unwrap_or_else(|_| decoded.trim().to_string())
+    }
+
+    async fn execute_web_fetch(
+        &self,
+        raw_url: &str,
+        max_chars: usize,
+    ) -> Result<String, AgentError> {
+        if !self.web_tools_enabled() {
+            return Err(AgentError::Execution("web tools are disabled".to_string()));
+        }
+        let url = Self::validate_public_web_url(raw_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("BeeBotOS/1.0 (+https://github.com/beebotos/beebotos)")
+            .build()
+            .map_err(|e| AgentError::Execution(format!("Failed to build HTTP client: {}", e)))?;
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| AgentError::Execution(format!("web_fetch failed: {}", e)))?;
+        let final_url = response.url().clone();
+        Self::validate_public_web_url(final_url.as_str())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AgentError::Execution(format!(
+                "web_fetch returned HTTP {} for {}",
+                status, final_url
+            )));
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AgentError::Execution(format!("Failed to read response body: {}", e)))?;
+        let cleaned = Self::strip_html_to_text(&text);
+        let truncated: String = cleaned.chars().take(max_chars).collect();
+        let suffix = if cleaned.chars().count() > max_chars {
+            format!(
+                "\n\n...[truncated, total chars: {}]",
+                cleaned.chars().count()
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "URL: {}\nStatus: {}\n\n{}{}",
+            final_url, status, truncated, suffix
+        ))
+    }
+
+    fn decode_html_entities(text: &str) -> String {
+        text.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+    }
+
+    fn decode_duckduckgo_url(raw: &str) -> String {
+        if let Ok(parsed) = url::Url::parse(raw) {
+            if parsed.domain() == Some("duckduckgo.com") {
+                for (key, value) in parsed.query_pairs() {
+                    if key == "uddg" {
+                        return value.to_string();
+                    }
+                }
+            }
+        }
+        raw.to_string()
+    }
+
+    fn parse_duckduckgo_results(html: &str, count: usize) -> Vec<(String, String, String)> {
+        let mut results = Vec::new();
+        let link_re = match regex::Regex::new(
+            r#"(?is)<a[^>]+class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#,
+        ) {
+            Ok(re) => re,
+            Err(_) => return results,
+        };
+        for caps in link_re.captures_iter(html) {
+            let raw_url = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let title_html = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let url = Self::decode_duckduckgo_url(&Self::decode_html_entities(raw_url));
+            let title = Self::strip_html_to_text(title_html);
+            if title.is_empty() || url.is_empty() {
+                continue;
+            }
+            results.push((title, url, String::new()));
+            if results.len() >= count {
+                break;
+            }
+        }
+        results
+    }
+
+    async fn execute_web_search(
+        &self,
+        query: &str,
+        count: usize,
+        _country: Option<&str>,
+        _language: Option<&str>,
+        _freshness: Option<&str>,
+    ) -> Result<String, AgentError> {
+        if !self.web_tools_enabled() {
+            return Err(AgentError::Execution("web tools are disabled".to_string()));
+        }
+        let provider = std::env::var("BEEBOTOS_WEB_SEARCH_PROVIDER")
+            .unwrap_or_else(|_| "duckduckgo".to_string())
+            .to_lowercase();
+        if provider != "duckduckgo" {
+            return Err(AgentError::Execution(format!(
+                "web_search provider '{}' is not configured; only keyless duckduckgo is available",
+                provider
+            )));
+        }
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            urlencoding::encode(query)
+        );
+        let parsed_url = Self::validate_public_web_url(&url)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("BeeBotOS/1.0 (+https://github.com/beebotos/beebotos)")
+            .build()
+            .map_err(|e| AgentError::Execution(format!("Failed to build HTTP client: {}", e)))?;
+        let response = client
+            .get(parsed_url)
+            .send()
+            .await
+            .map_err(|e| AgentError::Execution(format!("DuckDuckGo search failed: {}", e)))?;
+        let final_url = response.url().clone();
+        Self::validate_public_web_url(final_url.as_str())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AgentError::Execution(format!(
+                "DuckDuckGo search returned HTTP {}",
+                status
+            )));
+        }
+        let html = response
+            .text()
+            .await
+            .map_err(|e| AgentError::Execution(format!("Failed to read search response: {}", e)))?;
+        let results = Self::parse_duckduckgo_results(&html, count);
+        if results.is_empty() {
+            return Err(AgentError::Execution(
+                "DuckDuckGo returned no parseable results; it may be blocking automated search"
+                    .to_string(),
+            ));
+        }
+        let mut lines = vec![format!(
+            "Provider: duckduckgo\nQuery: {}\nResults: {}",
+            query,
+            results.len()
+        )];
+        for (idx, (title, url, snippet)) in results.into_iter().enumerate() {
+            if snippet.is_empty() {
+                lines.push(format!("{}. {}\n   {}", idx + 1, title, url));
+            } else {
+                lines.push(format!(
+                    "{}. {}\n   {}\n   {}",
+                    idx + 1,
+                    title,
+                    url,
+                    snippet
+                ));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    async fn activate_skill_context(
+        &self,
+        session_key: &str,
+        skill_id: &str,
+    ) -> Result<String, AgentError> {
+        let registry = self
+            .skill_registry
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidConfig("Skill registry not configured".into()))?;
+        let skill = registry
+            .get(skill_id)
+            .await
+            .ok_or_else(|| AgentError::SkillNotFound(skill_id.to_string()))?;
+        if !skill.enabled {
+            return Err(AgentError::Execution(format!(
+                "Skill '{}' is disabled",
+                skill_id
+            )));
+        }
+        let doc = registry
+            .get_skill_description(skill_id, crate::skills::registry::SkillDisclosureLevel::L3)
+            .await
+            .unwrap_or_else(|| skill.skill.manifest.prompt_template.clone());
+        let context = format!(
+            "## Active Skill: {} (`{}`)\n{}\n\nCapabilities: {}",
+            skill.skill.name,
+            skill.skill.id,
+            if doc.trim().is_empty() {
+                skill.skill.manifest.description.clone()
+            } else {
+                doc
+            },
+            skill.skill.manifest.capabilities.join(", ")
+        );
+        {
+            let mut active = self.active_skill_contexts.write().await;
+            let entry = active.entry(session_key.to_string()).or_default();
+            if !entry
+                .iter()
+                .any(|item| item.contains(&format!("`{}`", skill_id)))
+            {
+                entry.push(context);
+            }
+        }
+        let _ = registry.record_usage(skill_id).await;
+        Ok(format!(
+            "Activated skill '{}' for session '{}'. Future turns will include its context.",
+            skill_id, session_key
+        ))
+    }
+
+    async fn build_skill_index_context(&self) -> String {
+        let Some(registry) = &self.skill_registry else {
+            return "No skill registry is configured.".to_string();
+        };
+        let mut skills = registry.list_enabled().await;
+        skills.sort_by(|a, b| a.skill.id.cmp(&b.skill.id));
+        if skills.is_empty() {
+            return "No enabled skills are available.".to_string();
+        }
+        let mut lines = vec![
+            "Available skills are context packs, not executable tools. If one is relevant, call \
+             activate_skill with its exact id before using its guidance."
+                .to_string(),
+        ];
+        for skill in skills.iter().take(80) {
+            let l2 = registry
+                .get_skill_description(
+                    &skill.skill.id,
+                    crate::skills::registry::SkillDisclosureLevel::L2,
+                )
+                .await
+                .unwrap_or_else(|| skill.skill.manifest.description.clone());
+            lines.push(format!(
+                "- `{}`: {}",
+                skill.skill.id,
+                l2.chars().take(220).collect::<String>()
+            ));
+        }
+        if skills.len() > 80 {
+            lines.push(format!("...{} more skills omitted.", skills.len() - 80));
+        }
+        lines.join("\n")
+    }
+
+    async fn active_skill_context_for_session(&self, session_key: &str) -> Option<String> {
+        let active = self.active_skill_contexts.read().await;
+        let contexts = active.get(session_key)?;
+        if contexts.is_empty() {
+            None
+        } else {
+            Some(contexts.join("\n\n"))
+        }
+    }
+
+    async fn execute_react_tool_call(
+        &self,
+        tool_call: &crate::llm::ToolCall,
+        session_key: &str,
+        input_text: &str,
+    ) -> Result<String, AgentError> {
+        let tool_name = tool_call.function.name.as_str();
+        let params = Self::parse_tool_arguments(&tool_call.function.arguments)?;
+        match tool_name {
+            "activate_skill" => {
+                let skill_id = Self::tool_arg(&params, "skill_id")
+                    .ok_or_else(|| {
+                        AgentError::Execution("activate_skill requires skill_id".to_string())
+                    })?
+                    .trim();
+                self.activate_skill_context(session_key, skill_id).await
+            }
+            "web_fetch" => {
+                let url = Self::tool_arg(&params, "url")
+                    .ok_or_else(|| AgentError::Execution("web_fetch requires url".to_string()))?;
+                let max_chars = Self::tool_arg(&params, "max_chars")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(12000)
+                    .clamp(1, 50000);
+                self.execute_web_fetch(url, max_chars).await
+            }
+            "web_search" => {
+                let query = Self::tool_arg(&params, "query").ok_or_else(|| {
+                    AgentError::Execution("web_search requires query".to_string())
+                })?;
+                let count = Self::tool_arg(&params, "count")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(5)
+                    .clamp(1, 10);
+                self.execute_web_search(
+                    query,
+                    count,
+                    Self::tool_arg(&params, "country"),
+                    Self::tool_arg(&params, "language"),
+                    Self::tool_arg(&params, "freshness"),
+                )
+                .await
+            }
+            _ if Self::is_builtin_workspace_tool(tool_name) => {
+                self.execute_builtin_workspace_tool(tool_name, params.as_ref(), input_text)
+                    .await
+            }
+            _ => Err(AgentError::Execution(format!(
+                "Unknown ReAct tool '{}'. Skills must be activated with activate_skill, not \
+                 executed as tools.",
+                tool_name
+            ))),
+        }
+    }
+
+    fn assistant_tool_call_message(tool_calls: &[crate::llm::ToolCall]) -> communication::Message {
+        let mut metadata = HashMap::new();
+        metadata.insert("role".to_string(), "assistant".to_string());
+        if let Ok(json) = serde_json::to_string(tool_calls) {
+            metadata.insert("tool_calls_json".to_string(), json);
+        }
+        communication::Message::with_metadata(
+            uuid::Uuid::new_v4(),
+            communication::PlatformType::Custom,
+            "",
+            metadata,
+        )
+    }
+
+    fn tool_result_message(
+        tool_call_id: &str,
+        result: impl Into<String>,
+    ) -> communication::Message {
+        let mut metadata = HashMap::new();
+        metadata.insert("role".to_string(), "tool".to_string());
+        metadata.insert("tool_call_id".to_string(), tool_call_id.to_string());
+        communication::Message::with_metadata(
+            uuid::Uuid::new_v4(),
+            communication::PlatformType::Custom,
+            result,
+            metadata,
+        )
+    }
+
+    async fn emit_react_trace(&self, event: crate::react_trace::ReActTraceEvent) {
+        if let Some(sink) = &self.react_trace_sink {
+            if let Err(e) = sink.emit(event).await {
+                warn!("Failed to emit ReAct trace event: {}", e);
+            }
+        }
+    }
+
+    fn react_run_id(task_id: &str) -> String {
+        format!("react-{}-{}", task_id, uuid::Uuid::new_v4())
+    }
+
+    fn tool_arguments_preview(tool_call: &crate::llm::ToolCall) -> String {
+        crate::react_trace::sanitize_preview(&tool_call.function.arguments)
+    }
+
+    fn recoverable_tool_error(tool_name: &str, error: impl std::fmt::Display) -> String {
+        crate::react_trace::format_tool_error(tool_name, error)
+    }
+
+    fn recoverable_skill_observation(skill_id: &str, output: &str) -> String {
+        format!(
+            "Skill '{}' returned a recoverable failure.\nObservation: {}\n\nDo not treat this as \
+             the final answer. Use this observation to retry with corrected parameters, choose a \
+             more appropriate tool/skill, or ask the user one concise clarification question if \
+             the missing information cannot be inferred.",
+            skill_id,
+            output.trim()
+        )
+    }
+
+    async fn force_final_react_answer(
+        &self,
+        llm: &Arc<dyn communication::LLMCallInterface>,
+        mut loop_messages: Vec<communication::Message>,
+        tools: Vec<communication::ToolDefinition>,
+        extra_params: HashMap<String, String>,
+        max_tool_rounds: u32,
+    ) -> Result<String, AgentError> {
+        let mut metadata = HashMap::new();
+        metadata.insert("role".to_string(), "system".to_string());
+        loop_messages.push(communication::Message::with_metadata(
+            uuid::Uuid::new_v4(),
+            communication::PlatformType::Custom,
+            format!(
+                "The ReAct/tool loop has reached the maximum of {} rounds. Do not call any more \
+                 tools. Produce the best final answer based on the observations already available.",
+                max_tool_rounds
+            ),
+            metadata,
+        ));
+
+        let mut final_params = extra_params;
+        final_params.insert("tool_choice".to_string(), "none".to_string());
+        llm.call_llm_tool_turn(loop_messages, tools, Some(final_params))
+            .await
+            .map(|turn| Self::cleanup_thinking_process(&turn.content))
+            .map_err(|e| AgentError::Execution(format!("Forced final answer failed: {}", e)))
+    }
+
     pub fn new(config: AgentConfig) -> Self {
         Self {
             config,
@@ -134,9 +1504,11 @@ impl Agent {
             pending_parameter_forms: Arc::new(RwLock::new(HashMap::new())),
             skip_approval: std::sync::atomic::AtomicBool::new(false),
             prompt_cache: Some(Arc::new(crate::prompt::PromptCache::new())),
-            max_rounds: 10,
+            max_rounds: crate::react_trace::DEFAULT_REACT_MAX_TOOL_ROUNDS,
             skill_feedback_collector: Some(crate::skills::feedback::SkillImprovementEngine::new()),
             evolution_scheduler: None,
+            react_trace_sink: None,
+            active_skill_contexts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -165,6 +1537,7 @@ impl Agent {
         child.outbound_router = self.outbound_router.clone();
         child.queue_manager = self.queue_manager.clone();
         child.workflow_registry = self.workflow_registry.clone();
+        child.react_trace_sink = self.react_trace_sink.clone();
         info!(
             "Spawned sub-agent {} from parent {}",
             child.config.id, self.config.id
@@ -568,10 +1941,9 @@ impl Agent {
             }
         }
 
-        Err(AgentError::Execution(format!(
-            "Tool '{}' not found",
-            tool_name
-        )))
+        Err(AgentError::Execution(
+            crate::react_trace::format_unknown_tool_error(tool_name, &[]),
+        ))
     }
 
     /// Evaluate a simple tool chain condition against step results
@@ -663,11 +2035,19 @@ impl Agent {
 
     /// 🆕 OPTIMIZATION PHASE 4: Set max rounds limit
     pub fn with_max_rounds(mut self, max_rounds: u32) -> Self {
-        self.max_rounds = max_rounds;
+        self.max_rounds = crate::react_trace::clamp_react_max_tool_rounds(max_rounds);
         info!(
             "Max rounds set to {} for agent {}",
-            max_rounds, self.config.id
+            self.max_rounds, self.config.id
         );
+        self
+    }
+
+    pub fn with_react_trace_sink(
+        mut self,
+        sink: Arc<dyn crate::react_trace::ReActTraceSink>,
+    ) -> Self {
+        self.react_trace_sink = Some(sink);
         self
     }
 
@@ -1258,12 +2638,7 @@ impl Agent {
             task_id: task.id.clone(),
         };
 
-        // 🆕 OPTIMIZATION PHASE 4: Apply max rounds limit for LLM chat tasks
-        let result = if matches!(task.task_type, TaskType::LlmChat | TaskType::Custom(_)) {
-            self.process_task_with_round_limit(task).await
-        } else {
-            self.process_task(task).await
-        };
+        let result = self.process_task(task).await;
 
         self.state = state_manager::AgentState::Idle;
         result
@@ -1344,16 +2719,9 @@ impl Agent {
         let start_time = std::time::Instant::now();
         let task_id = task.id.clone();
 
-        // 🆕 SKILL MATCHING V2: Check if V2 components are available
-        let use_v2 = self.llm_intent_analyzer.is_some()
-            && self.skill_selector.is_some()
-            && matches!(task.task_type, TaskType::LlmChat | TaskType::Custom(_));
-
-        let result = if use_v2 {
-            // V2 Path: Pure LLM-driven intent + skill matching
-            self.process_task_v2(task).await
+        let result = if matches!(task.task_type, TaskType::LlmChat | TaskType::Custom(_)) {
+            self.process_task_react(&task).await
         } else {
-            // Legacy Path: Keep existing behavior for backward compatibility
             self.process_task_legacy(task).await
         };
 
@@ -1381,6 +2749,486 @@ impl Agent {
                 Err(e)
             }
         }
+    }
+
+    fn extract_react_input(
+        &self,
+        task: &Task,
+    ) -> (
+        String,
+        HashMap<String, String>,
+        Vec<(String, String)>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&task.input) {
+            let message = json
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or(&task.input)
+                .to_string();
+            let mut params = task.parameters.clone();
+            for key in ["platform", "channel_id", "user_id", "session_id"] {
+                if let Some(value) = json.get(key).and_then(|v| v.as_str()) {
+                    params.insert(key.to_string(), value.to_string());
+                }
+            }
+            let history: Vec<(String, String)> = json
+                .get("history")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            let role = v.get("role").and_then(|r| r.as_str())?;
+                            let content = v.get("content").and_then(|c| c.as_str())?;
+                            Some((role.to_string(), content.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let memory_context = json
+                .get("memory_context")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string());
+            let weather_data = json
+                .get("weather_data")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string());
+            let session_key = params
+                .get("session_id")
+                .or_else(|| params.get("channel_id"))
+                .cloned()
+                .unwrap_or_else(|| task.id.clone());
+            (
+                message,
+                params,
+                history,
+                memory_context,
+                weather_data,
+                session_key,
+            )
+        } else {
+            (
+                task.input.clone(),
+                task.parameters.clone(),
+                Vec::new(),
+                None,
+                None,
+                task.parameters
+                    .get("session_id")
+                    .or_else(|| task.parameters.get("channel_id"))
+                    .cloned()
+                    .unwrap_or_else(|| task.id.clone()),
+            )
+        }
+    }
+
+    async fn build_react_messages(
+        &self,
+        input_text: &str,
+        history: &[(String, String)],
+        gateway_memory_context: &Option<String>,
+        weather_data: &Option<String>,
+        session_key: &str,
+    ) -> Vec<communication::Message> {
+        let skill_index = self.build_skill_index_context().await;
+        let active_skill_context = self.active_skill_context_for_session(session_key).await;
+        let controlled_tool_prompt = if self.controlled_workspace_tools_enabled() {
+            "Controlled workspace tools are currently enabled. You may use write_file, edit_file, \
+             and exec when the user asks you to create files, modify files, run code, or execute \
+             commands. Keep all paths inside the workspace root."
+        } else {
+            "Controlled workspace tools such as write_file, edit_file, and exec are not exposed \
+             right now. Do not claim you can write files or run commands unless those tools are \
+             present."
+        };
+        let mut system = format!(
+            "You are {} ({}).\n\nUse an OpenClaw-style ReAct loop: answer directly when no tool \
+             is needed; otherwise call the most appropriate tool, observe the result, then \
+             continue until you can give the user a natural final answer. Do not claim you cannot \
+             inspect the environment; use tools when inspection is needed.\n\n## \
+             Workspace\nWorking directory: {}\nAll workspace tools are restricted to this \
+             root.\n\nThis is the BeeBotOS user workspace, normally ./data/workspace relative to \
+             the repo. Treat it as your current working directory, not the repository root.\n\n## \
+             Tools\nExecutable tools include read_file, list_dir, glob, grep, web_fetch, \
+             web_search, and activate_skill. {}\n\n## Skills\n{}",
+            self.config.name,
+            self.config.description,
+            self.workspace_dir_display(),
+            controlled_tool_prompt,
+            skill_index
+        );
+        if let Some(active) = active_skill_context {
+            system.push_str("\n\n## Active Skill Contexts\n");
+            system.push_str(&active);
+        }
+
+        let mut messages = vec![communication::Message::with_metadata(
+            uuid::Uuid::new_v4(),
+            communication::PlatformType::Custom,
+            system,
+            {
+                let mut metadata = HashMap::new();
+                metadata.insert("role".to_string(), "system".to_string());
+                metadata
+            },
+        )];
+
+        if let Some(memory) = gateway_memory_context {
+            if !memory.trim().is_empty() {
+                messages.push(communication::Message::with_metadata(
+                    uuid::Uuid::new_v4(),
+                    communication::PlatformType::Custom,
+                    format!("Relevant memory:\n{}", memory),
+                    {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("role".to_string(), "system".to_string());
+                        metadata
+                    },
+                ));
+            }
+        } else if let Some(ref memory) = self.memory_system {
+            if let Ok(results) = memory.search(input_text).await {
+                let context = results
+                    .iter()
+                    .take(4)
+                    .map(|r| format!("- {}", r.content))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !context.is_empty() {
+                    messages.push(communication::Message::with_metadata(
+                        uuid::Uuid::new_v4(),
+                        communication::PlatformType::Custom,
+                        format!("Relevant memory:\n{}", context),
+                        {
+                            let mut metadata = HashMap::new();
+                            metadata.insert("role".to_string(), "system".to_string());
+                            metadata
+                        },
+                    ));
+                }
+            }
+        }
+
+        for (role, content) in history {
+            let normalized_role = match role.as_str() {
+                "assistant" => "assistant",
+                "system" => "system",
+                _ => "user",
+            };
+            let mut metadata = HashMap::new();
+            metadata.insert("role".to_string(), normalized_role.to_string());
+            messages.push(communication::Message::with_metadata(
+                uuid::Uuid::new_v4(),
+                communication::PlatformType::Custom,
+                content.clone(),
+                metadata,
+            ));
+        }
+
+        let user_message = if let Some(weather) = weather_data {
+            if weather.trim().is_empty() {
+                input_text.to_string()
+            } else {
+                format!(
+                    "{}\n\nReference weather data:\n{}\nUse this data if relevant.",
+                    input_text, weather
+                )
+            }
+        } else {
+            input_text.to_string()
+        };
+        let mut metadata = HashMap::new();
+        metadata.insert("role".to_string(), "user".to_string());
+        messages.push(communication::Message::with_metadata(
+            uuid::Uuid::new_v4(),
+            communication::PlatformType::Custom,
+            user_message,
+            metadata,
+        ));
+        messages
+    }
+
+    async fn process_task_react(&self, task: &Task) -> Result<(String, Vec<Artifact>), AgentError> {
+        let llm = self
+            .llm_interface
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidConfig("LLM interface not configured".into()))?;
+        if !llm.supports_native_tools() {
+            return self.handle_llm_task_internal(task, None).await;
+        }
+
+        let (input_text, mut extra_params, history, memory_context, weather_data, session_key) =
+            self.extract_react_input(task);
+        let tools = self.builtin_react_tools();
+        let mut loop_messages = self
+            .build_react_messages(
+                &input_text,
+                &history,
+                &memory_context,
+                &weather_data,
+                &session_key,
+            )
+            .await;
+        extra_params.insert("tool_choice".to_string(), "auto".to_string());
+        extra_params.insert("max_tokens".to_string(), "1600".to_string());
+        if let Ok(json) = serde_json::to_string(&tools) {
+            extra_params.insert("tools_json".to_string(), json);
+        }
+        extra_params.insert("max_tool_rounds".to_string(), self.max_rounds.to_string());
+
+        let max_tool_rounds = crate::react_trace::clamp_react_max_tool_rounds(self.max_rounds);
+        let run_id = Self::react_run_id(&task.id);
+        extra_params.insert("agent_id".to_string(), self.config.id.clone());
+        extra_params.insert("react_run_id".to_string(), run_id.clone());
+        self.emit_react_trace(
+            crate::react_trace::ReActTraceEvent::new(
+                run_id.clone(),
+                session_key.clone(),
+                self.config.id.clone(),
+                0,
+                max_tool_rounds,
+                crate::react_trace::ReActTracePhase::LoopStarted,
+            )
+            .with_content_preview(&input_text),
+        )
+        .await;
+        for round in 0..max_tool_rounds {
+            let round_number = round + 1;
+            extra_params.insert("react_round".to_string(), round_number.to_string());
+            let turn = llm
+                .call_llm_tool_turn(
+                    loop_messages.clone(),
+                    tools.clone(),
+                    Some(extra_params.clone()),
+                )
+                .await
+                .map_err(|e| AgentError::Execution(format!("LLM ReAct turn failed: {}", e)))?;
+
+            if turn.tool_calls.is_empty() {
+                let response = Self::cleanup_thinking_process(&turn.content);
+                self.emit_react_trace(
+                    crate::react_trace::ReActTraceEvent::new(
+                        run_id.clone(),
+                        session_key.clone(),
+                        self.config.id.clone(),
+                        round_number,
+                        max_tool_rounds,
+                        crate::react_trace::ReActTracePhase::FinalAnswer,
+                    )
+                    .with_content_preview(&response),
+                )
+                .await;
+                if response.trim().is_empty() {
+                    return Ok((
+                        "抱歉，AI 暂时无法生成回复，请稍后再试。".to_string(),
+                        vec![],
+                    ));
+                }
+                if let Some(skill_observation) = self
+                    .try_execute_skill_trigger_text(&response, &input_text, &weather_data)
+                    .await?
+                {
+                    if skill_observation.success {
+                        return Ok((skill_observation.output, vec![]));
+                    }
+
+                    info!(
+                        "Text skill trigger returned recoverable observation; continuing ReAct \
+                         loop"
+                    );
+                    let synthetic_tool_id = format!("skill-text-{}", uuid::Uuid::new_v4());
+                    loop_messages.push(Self::assistant_tool_call_message(&[
+                        crate::llm::ToolCall {
+                            id: synthetic_tool_id.clone(),
+                            r#type: "function".to_string(),
+                            function: crate::llm::FunctionCall {
+                                name: skill_observation.skill_id,
+                                arguments: skill_observation.arguments,
+                            },
+                        },
+                    ]));
+                    loop_messages.push(Self::tool_result_message(
+                        &synthetic_tool_id,
+                        skill_observation.output,
+                    ));
+                    continue;
+                }
+                return Ok((response, vec![]));
+            }
+
+            info!(
+                "process_task_react: round {} returned {} tool call(s)",
+                round_number,
+                turn.tool_calls.len()
+            );
+            self.emit_react_trace(
+                crate::react_trace::ReActTraceEvent::new(
+                    run_id.clone(),
+                    session_key.clone(),
+                    self.config.id.clone(),
+                    round_number,
+                    max_tool_rounds,
+                    crate::react_trace::ReActTracePhase::AssistantToolCall,
+                )
+                .with_content_preview(format!("{} tool call(s)", turn.tool_calls.len())),
+            )
+            .await;
+            loop_messages.push(Self::assistant_tool_call_message(&turn.tool_calls));
+            for tool_call in &turn.tool_calls {
+                self.emit_react_trace(
+                    crate::react_trace::ReActTraceEvent::new(
+                        run_id.clone(),
+                        session_key.clone(),
+                        self.config.id.clone(),
+                        round_number,
+                        max_tool_rounds,
+                        crate::react_trace::ReActTracePhase::ToolStarted,
+                    )
+                    .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                    .with_arguments_preview(Self::tool_arguments_preview(tool_call)),
+                )
+                .await;
+                let output = match self
+                    .execute_react_tool_call(tool_call, &session_key, &input_text)
+                    .await
+                {
+                    Ok(output) => {
+                        self.emit_react_trace(
+                            crate::react_trace::ReActTraceEvent::new(
+                                run_id.clone(),
+                                session_key.clone(),
+                                self.config.id.clone(),
+                                round_number,
+                                max_tool_rounds,
+                                crate::react_trace::ReActTracePhase::ToolResult,
+                            )
+                            .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                            .with_content_preview(&output),
+                        )
+                        .await;
+                        output
+                    }
+                    Err(e) => {
+                        warn!("ReAct tool '{}' failed: {}", tool_call.function.name, e);
+                        let output = Self::recoverable_tool_error(&tool_call.function.name, e);
+                        self.emit_react_trace(
+                            crate::react_trace::ReActTraceEvent::new(
+                                run_id.clone(),
+                                session_key.clone(),
+                                self.config.id.clone(),
+                                round_number,
+                                max_tool_rounds,
+                                crate::react_trace::ReActTracePhase::ToolError,
+                            )
+                            .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                            .with_content_preview(&output)
+                            .error(),
+                        )
+                        .await;
+                        output
+                    }
+                };
+                loop_messages.push(Self::tool_result_message(&tool_call.id, output));
+
+                if tool_call.function.name == "activate_skill" {
+                    if let Some(active) = self.active_skill_context_for_session(&session_key).await
+                    {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("role".to_string(), "system".to_string());
+                        loop_messages.push(communication::Message::with_metadata(
+                            uuid::Uuid::new_v4(),
+                            communication::PlatformType::Custom,
+                            format!("Updated active skill contexts:\n{}", active),
+                            metadata,
+                        ));
+                    }
+                }
+            }
+        }
+
+        self.emit_react_trace(
+            crate::react_trace::ReActTraceEvent::new(
+                run_id.clone(),
+                session_key.clone(),
+                self.config.id.clone(),
+                max_tool_rounds,
+                max_tool_rounds,
+                crate::react_trace::ReActTracePhase::LoopLimitReached,
+            )
+            .with_content_preview("Maximum ReAct/tool rounds reached; requesting final answer."),
+        )
+        .await;
+        let response = self
+            .force_final_react_answer(llm, loop_messages, tools, extra_params, max_tool_rounds)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Forced final ReAct answer failed: {}", e);
+                format!(
+                    "工具循环达到最大轮次限制 ({} 轮)，且模型未能生成最终回复。",
+                    max_tool_rounds
+                )
+            });
+        Ok((response, vec![]))
+    }
+
+    async fn try_execute_skill_trigger_text(
+        &self,
+        response: &str,
+        input_text: &str,
+        weather_data: &Option<String>,
+    ) -> Result<Option<TextSkillObservation>, AgentError> {
+        let trimmed = response.trim();
+        let Some(skill_start) = trimmed.find("SKILL:") else {
+            return Ok(None);
+        };
+        let skill_part = trimmed[skill_start + "SKILL:".len()..].trim();
+        if skill_part.is_empty() {
+            return Ok(None);
+        }
+
+        let (skill_id, arguments) = if let Some(pos) = skill_part.find('|') {
+            let skill_id = skill_part[..pos].trim();
+            let arguments = skill_part[pos + 1..]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (skill_id, arguments)
+        } else {
+            let skill_id = skill_part.split_whitespace().next().unwrap_or("").trim();
+            (skill_id, "{}".to_string())
+        };
+
+        if skill_id.is_empty() {
+            return Ok(None);
+        }
+
+        info!(
+            "ReAct returned text skill trigger '{}'; executing instead of returning raw protocol",
+            skill_id
+        );
+
+        let tool_call = crate::llm::ToolCall {
+            id: format!("skill-text-{}", uuid::Uuid::new_v4()),
+            r#type: "function".to_string(),
+            function: crate::llm::FunctionCall {
+                name: skill_id.to_string(),
+                arguments: arguments.clone(),
+            },
+        };
+
+        let (output, success) = self
+            .execute_native_tool_call(&tool_call, &HashMap::new(), input_text, weather_data)
+            .await?;
+        Ok(Some(TextSkillObservation {
+            skill_id: skill_id.to_string(),
+            arguments,
+            output,
+            success,
+        }))
     }
 
     /// 🆕 SKILL MATCHING V2: Pure LLM-driven task processing
@@ -1908,7 +3756,8 @@ impl Agent {
         // Step 5: Execute the ReAct loop
         let executor = crate::skills::UnifiedReActExecutor::new(llm).with_config(
             crate::skills::UnifiedReActConfig {
-                max_rounds: 10,
+                max_rounds: crate::react_trace::clamp_react_max_tool_rounds(self.max_rounds)
+                    as usize,
                 round_timeout_sec: 30,
                 enable_reflection: true,
                 require_structured_output: true,
@@ -1926,33 +3775,38 @@ impl Agent {
                 );
 
                 // Step 6: Post-process the final answer (safety checks)
-                let mut processed = match crate::skills::investment_analysis::post_process_final_answer(
-                    &raw_content,
-                    user_risk_level,
-                ) {
-                    Ok(report_json) => {
-                        // Step 7: Format as user-friendly Markdown
-                        let formatted = match crate::skills::investment_analysis::format_report_for_user(
-                            &report_json,
-                        ) {
-                            Ok(formatted) => formatted,
-                            Err(e) => {
-                                warn!("Failed to format report: {}. Returning raw JSON.", e);
-                                report_json.clone()
-                            }
-                        };
+                let mut processed =
+                    match crate::skills::investment_analysis::post_process_final_answer(
+                        &raw_content,
+                        user_risk_level,
+                    ) {
+                        Ok(report_json) => {
+                            // Step 7: Format as user-friendly Markdown
+                            let formatted =
+                                match crate::skills::investment_analysis::format_report_for_user(
+                                    &report_json,
+                                ) {
+                                    Ok(formatted) => formatted,
+                                    Err(e) => {
+                                        warn!(
+                                            "Failed to format report: {}. Returning raw JSON.",
+                                            e
+                                        );
+                                        report_json.clone()
+                                    }
+                                };
 
-                        // 🆕 FIX: If user originally requested a trade, try to extract
-                        // trade_request from the ReAct report and trigger execution.
-                        let trade_keywords = [
-                            "开单", "下单", "买入", "卖出", "交易", "买", "卖",
-                            "order", "buy", "sell", "place", "trade",
-                        ];
-                        let has_trade_intent = trade_keywords.iter().any(|kw| {
-                            message_text.to_lowercase().contains(kw)
-                        });
-                        if has_trade_intent {
-                            if let Ok(report) = serde_json::from_str::<
+                            // 🆕 FIX: If user originally requested a trade, try to extract
+                            // trade_request from the ReAct report and trigger execution.
+                            let trade_keywords = [
+                                "开单", "下单", "买入", "卖出", "交易", "买", "卖", "order", "buy",
+                                "sell", "place", "trade",
+                            ];
+                            let has_trade_intent = trade_keywords
+                                .iter()
+                                .any(|kw| message_text.to_lowercase().contains(kw));
+                            if has_trade_intent {
+                                if let Ok(report) = serde_json::from_str::<
                                 crate::skills::investment_analysis::types::InvestmentAnalysisReport,
                             >(&report_json)
                             {
@@ -1990,18 +3844,18 @@ impl Agent {
                                     }
                                 }
                             }
-                        }
+                            }
 
-                        formatted
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Post-processing failed for task {}: {}. Returning raw LLM output.",
-                            task_id, e
-                        );
-                        raw_content
-                    }
-                };
+                            formatted
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Post-processing failed for task {}: {}. Returning raw LLM output.",
+                                task_id, e
+                            );
+                            raw_content
+                        }
+                    };
 
                 Ok((processed, vec![]))
             }
@@ -2318,6 +4172,26 @@ impl Agent {
         };
         let lower = input_text.to_lowercase();
 
+        let skip_direct_answer_reroute = task
+            .parameters
+            .get("_skip_direct_answer")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        if !skip_direct_answer_reroute
+            && self
+                .llm_interface
+                .as_ref()
+                .map_or(false, |llm| llm.supports_native_tools())
+        {
+            let mut tool_task = task.clone();
+            tool_task
+                .parameters
+                .insert("_skip_direct_answer".to_string(), "true".to_string());
+            let intent =
+                crate::intent::IntentAnalysis::new(crate::intent::UserIntent::DirectAnswer, 0.8);
+            return Box::pin(self.handle_llm_task_with_intent(&tool_task, &intent)).await;
+        }
+
         // Safety net: real-time data queries must go through skill injection
         let needs_realtime_data = lower.contains("天气")
             || lower.contains("weather")
@@ -2579,7 +4453,8 @@ impl Agent {
 
         if !skip_planning && is_complex {
             info!(
-                "🧠 Complex LLM task detected (message length: {}), using Unified ReAct for task {}",
+                "🧠 Complex LLM task detected (message length: {}), using Unified ReAct for task \
+                 {}",
                 message_text.len(),
                 task.id
             );
@@ -2836,7 +4711,7 @@ impl Agent {
                                             .collect::<Vec<_>>()
                                             .join("\n");
                                         return Ok((
-                                            format!("MCP tool returned error: {}", error_text),
+                                            format_mcp_call_error(skill_id, &error_text),
                                             vec![],
                                         ));
                                     } else {
@@ -2861,7 +4736,10 @@ impl Agent {
                                 }
                                 Err(e) => {
                                     warn!("Direct MCP tool call for '{}' failed: {}", skill_id, e);
-                                    return Ok((format!("MCP tool 调用失败: {}", e), vec![]));
+                                    return Ok((
+                                        format_mcp_call_error(skill_id, &e.to_string()),
+                                        vec![],
+                                    ));
                                 }
                             }
                         } else {
@@ -2972,6 +4850,26 @@ impl Agent {
              用户问的是...\"、\"系统提示我...\"、\"我需要...\"、\"根据规则...\"开头。",
             persona
         );
+        let workspace_context = format!(
+            "\n\n## Workspace\nYour working directory is: {}\nTreat this directory as the single \
+             global workspace for file operations unless the user explicitly gives a narrower \
+             path. By default this is ./data/workspace relative to the BeeBotOS repository, not \
+             the repository root.\n\n## Built-in Workspace Tools\nYou can call these top-level \
+             tools when the user asks about files, code, commands, or the current environment:\n- \
+             read_file(path, max_chars?): read a UTF-8 file\n- list_dir(path?): list a \
+             directory\n{} Use available tools instead of claiming you cannot inspect the \
+             environment.",
+            self.workspace_dir_display(),
+            if self.controlled_workspace_tools_enabled() {
+                "Controlled tools are enabled: write_file(path, content), edit_file(path, \
+                 old_text, new_text, replace_all?), and exec(command, working_dir?, timeout_ms?) \
+                 are available."
+            } else {
+                "Controlled tools such as write_file, edit_file, and exec exist but are disabled \
+                 unless runtime policy explicitly enables them."
+            }
+        );
+        persona.push_str(&workspace_context);
 
         // 🆕 OPTIMIZATION PHASE 2: Add REASONING_SCRATCHPAD hint for complex tasks
         if matches!(
@@ -3172,7 +5070,7 @@ impl Agent {
 
         let mut tool_name_map: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        let mut native_tools: Vec<communication::ToolDefinition> = Vec::new();
+        let mut native_tools: Vec<communication::ToolDefinition> = self.builtin_workspace_tools();
         if let Some(ref registry) = self.skill_registry {
             let all_skills = registry.list_all().await;
             if !all_skills.is_empty() && top_n > 0 {
@@ -3622,14 +5520,18 @@ impl Agent {
                 }
 
                 if !tools.is_empty() {
-                    native_tools = tools;
+                    native_tools.extend(tools);
                     match serde_json::to_string(&native_tools) {
                         Ok(json) => {
                             extra_params.insert("tools_json".to_string(), json);
                             info!(
-                                "handle_llm_task: injected {} / {} tools for native function \
-                                 calling (keywords: {:?})",
+                                "handle_llm_task: injected {} total tools (including built-ins), \
+                                 {} / {} matched skills for native function calling (keywords: \
+                                 {:?})",
                                 native_tools.len(),
+                                native_tools
+                                    .len()
+                                    .saturating_sub(self.builtin_workspace_tools().len()),
                                 all_skills.len(),
                                 keywords
                             );
@@ -3639,23 +5541,37 @@ impl Agent {
                 }
             }
         }
+        if !native_tools.is_empty() && !extra_params.contains_key("tools_json") {
+            match serde_json::to_string(&native_tools) {
+                Ok(json) => {
+                    extra_params.insert("tools_json".to_string(), json);
+                    info!(
+                        "handle_llm_task: injected {} built-in workspace tools for native \
+                         function calling",
+                        native_tools.len()
+                    );
+                }
+                Err(e) => warn!("Failed to serialize built-in tools: {}", e),
+            }
+        }
 
         // 🟢 P2 FIX: Check LLM response cache for simple text queries (no images, < 500
         // chars)
-        let cache_key = if image_urls.is_empty() && input_text.len() < 500 {
-            let memory_hash = gateway_memory_context
-                .as_ref()
-                .map(|m| m.len().to_string())
-                .unwrap_or_else(|| "0".to_string());
-            Some(format!(
-                "{}|{}|{}",
-                self.config.id,
-                input_text.trim(),
-                memory_hash
-            ))
-        } else {
-            None
-        };
+        let cache_key =
+            if native_tools.is_empty() && image_urls.is_empty() && input_text.len() < 500 {
+                let memory_hash = gateway_memory_context
+                    .as_ref()
+                    .map(|m| m.len().to_string())
+                    .unwrap_or_else(|| "0".to_string());
+                Some(format!(
+                    "{}|{}|{}",
+                    self.config.id,
+                    input_text.trim(),
+                    memory_hash
+                ))
+            } else {
+                None
+            };
 
         if let Some(ref key) = cache_key {
             let cache = self.llm_response_cache.read().await;
@@ -3676,22 +5592,14 @@ impl Agent {
         // 🆕 FIX: When native function calling is active (tools_json present), skip the
         // bulky text-based skill catalog and inject a strong command-style system hint.
         let messages = if extra_params.contains_key("tools_json") {
-            // 🆕 FIX: Set tool_choice to required for SingleToolCall to force tool
-            // invocation
-            if matches!(
-                intent_opt.map(|i| &i.intent),
-                Some(crate::intent::UserIntent::SingleToolCall)
-            ) {
-                extra_params.insert("tool_choice".to_string(), "required".to_string());
-            }
             let mut result = vec![communication::Message::new(
                 uuid::Uuid::new_v4(),
                 communication::PlatformType::Custom,
-                "You are a function-calling assistant. When tools are provided, you MUST use \
-                 function calling. Do not provide analysis, explanations, or reasoning. Call the \
-                 most appropriate tool with the correct parameters. If a parameter is missing, \
-                 use a reasonable default or leave it empty. Never ask the user for missing \
-                 information."
+                "You are a workspace-aware assistant. Use function calling when the user asks \
+                 about files, code, commands, the current environment, or a task that clearly \
+                 needs a tool. For ordinary questions that do not need tools, answer directly. \
+                 When you do call a tool, call the most appropriate tool with correct parameters. \
+                 If a parameter is missing, use a reasonable default or leave it empty."
                     .to_string(),
             )];
             result.extend(messages);
@@ -3709,40 +5617,185 @@ impl Agent {
 
         let mut response = if !native_tools.is_empty() && llm.supports_native_tools() {
             info!(
-                "handle_llm_task: using native function calling with {} tools",
+                "handle_llm_task: using native tool loop with {} tools",
                 native_tools.len()
             );
-            match llm
-                .call_llm_with_tools(
-                    messages.clone(),
+            let mut loop_messages = messages.clone();
+            let max_tool_rounds = crate::react_trace::clamp_react_max_tool_rounds(self.max_rounds);
+            extra_params.insert("max_tool_rounds".to_string(), max_tool_rounds.to_string());
+            let session_key = extra_params
+                .get("session_id")
+                .or_else(|| extra_params.get("channel_id"))
+                .cloned()
+                .unwrap_or_else(|| task.id.clone());
+            let run_id = Self::react_run_id(&task.id);
+            extra_params.insert("agent_id".to_string(), self.config.id.clone());
+            extra_params.insert("react_run_id".to_string(), run_id.clone());
+            let mut final_text = String::new();
+
+            self.emit_react_trace(
+                crate::react_trace::ReActTraceEvent::new(
+                    run_id.clone(),
+                    session_key.clone(),
+                    self.config.id.clone(),
+                    0,
+                    max_tool_rounds,
+                    crate::react_trace::ReActTracePhase::LoopStarted,
+                )
+                .with_content_preview(&input_text),
+            )
+            .await;
+
+            for round in 0..max_tool_rounds {
+                let round_number = round + 1;
+                extra_params.insert("react_round".to_string(), round_number.to_string());
+                let turn = llm
+                    .call_llm_tool_turn(
+                        loop_messages.clone(),
+                        native_tools.clone(),
+                        Some(extra_params.clone()),
+                    )
+                    .await
+                    .map_err(|e| {
+                        AgentError::Execution(format!("LLM call with tools failed: {}", e))
+                    })?;
+
+                if turn.tool_calls.is_empty() {
+                    final_text = turn.content;
+                    self.emit_react_trace(
+                        crate::react_trace::ReActTraceEvent::new(
+                            run_id.clone(),
+                            session_key.clone(),
+                            self.config.id.clone(),
+                            round_number,
+                            max_tool_rounds,
+                            crate::react_trace::ReActTracePhase::FinalAnswer,
+                        )
+                        .with_content_preview(&final_text),
+                    )
+                    .await;
+                    break;
+                }
+
+                info!(
+                    "handle_llm_task: round {} returned {} tool call(s)",
+                    round_number,
+                    turn.tool_calls.len()
+                );
+                self.emit_react_trace(
+                    crate::react_trace::ReActTraceEvent::new(
+                        run_id.clone(),
+                        session_key.clone(),
+                        self.config.id.clone(),
+                        round_number,
+                        max_tool_rounds,
+                        crate::react_trace::ReActTracePhase::AssistantToolCall,
+                    )
+                    .with_content_preview(format!("{} tool call(s)", turn.tool_calls.len())),
+                )
+                .await;
+                loop_messages.push(Self::assistant_tool_call_message(&turn.tool_calls));
+
+                for tool_call in &turn.tool_calls {
+                    self.emit_react_trace(
+                        crate::react_trace::ReActTraceEvent::new(
+                            run_id.clone(),
+                            session_key.clone(),
+                            self.config.id.clone(),
+                            round_number,
+                            max_tool_rounds,
+                            crate::react_trace::ReActTracePhase::ToolStarted,
+                        )
+                        .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                        .with_arguments_preview(Self::tool_arguments_preview(tool_call)),
+                    )
+                    .await;
+                    let output = match self
+                        .execute_native_tool_call(
+                            tool_call,
+                            &tool_name_map,
+                            &input_text,
+                            &weather_data,
+                        )
+                        .await
+                    {
+                        Ok((output, success)) => {
+                            self.emit_react_trace(
+                                crate::react_trace::ReActTraceEvent::new(
+                                    run_id.clone(),
+                                    session_key.clone(),
+                                    self.config.id.clone(),
+                                    round_number,
+                                    max_tool_rounds,
+                                    if success {
+                                        crate::react_trace::ReActTracePhase::ToolResult
+                                    } else {
+                                        crate::react_trace::ReActTracePhase::ToolError
+                                    },
+                                )
+                                .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                                .with_content_preview(&output),
+                            )
+                            .await;
+                            output
+                        }
+                        Err(e) => {
+                            warn!("Native tool '{}' failed: {}", tool_call.function.name, e);
+                            let output = Self::recoverable_tool_error(&tool_call.function.name, e);
+                            self.emit_react_trace(
+                                crate::react_trace::ReActTraceEvent::new(
+                                    run_id.clone(),
+                                    session_key.clone(),
+                                    self.config.id.clone(),
+                                    round_number,
+                                    max_tool_rounds,
+                                    crate::react_trace::ReActTracePhase::ToolError,
+                                )
+                                .with_tool(tool_call.function.name.clone(), tool_call.id.clone())
+                                .with_content_preview(&output)
+                                .error(),
+                            )
+                            .await;
+                            output
+                        }
+                    };
+                    loop_messages.push(Self::tool_result_message(&tool_call.id, output));
+                }
+            }
+
+            if final_text.trim().is_empty() {
+                warn!(
+                    "Native tool loop ended without final text after {} rounds",
+                    max_tool_rounds
+                );
+                self.emit_react_trace(
+                    crate::react_trace::ReActTraceEvent::new(
+                        run_id.clone(),
+                        session_key.clone(),
+                        self.config.id.clone(),
+                        max_tool_rounds,
+                        max_tool_rounds,
+                        crate::react_trace::ReActTracePhase::LoopLimitReached,
+                    )
+                    .with_content_preview(
+                        "Maximum native tool rounds reached; requesting final answer.",
+                    ),
+                )
+                .await;
+                self.force_final_react_answer(
+                    llm,
+                    loop_messages,
                     native_tools.clone(),
-                    Some(extra_params.clone()),
+                    extra_params.clone(),
+                    max_tool_rounds,
                 )
                 .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let err_str = e.to_string();
-                    // 🆕 FIX: Retry without tool_choice when Claude thinking mode conflicts
-                    if err_str.contains("tool_choice") && err_str.contains("thinking") {
-                        warn!(
-                            "tool_choice incompatible with thinking mode, retrying without \
-                             tool_choice"
-                        );
-                        let mut retry_params = extra_params.clone();
-                        retry_params.remove("tool_choice");
-                        llm.call_llm_with_tools(messages.clone(), native_tools, Some(retry_params))
-                            .await
-                            .map_err(|e2| {
-                                AgentError::Execution(format!("LLM call with tools failed: {}", e2))
-                            })?
-                    } else {
-                        return Err(AgentError::Execution(format!(
-                            "LLM call with tools failed: {}",
-                            e
-                        )));
-                    }
-                }
+                .unwrap_or_else(|e| {
+                    warn!("Forced final native-tool answer failed: {}", e);
+                    "工具调用已完成，但模型没有生成最终回复。".to_string()
+                })
+            } else {
+                final_text
             }
         } else {
             llm.call_llm(messages.clone(), Some(extra_params.clone()))
@@ -3763,55 +5816,6 @@ impl Agent {
                 "抱歉，AI 暂时无法生成回复，请稍后再试。".to_string(),
                 vec![],
             ));
-        }
-
-        // 🆕 FIX: When native function calling is active but LLM returns analysis text
-        // instead of a tool call, retry once with a stripped-down prompt to force
-        // tool invocation.
-        let is_native_tools = extra_params.contains_key("tools_json");
-        // 🆕 FIX: Only retry if gateway has explicitly suggested a skill but LLM didn't
-        // call it. If no skill_hint exists, the LLM returning a text answer is
-        // correct behavior.
-        let has_skill_hint = skill_hint.is_some();
-        if is_native_tools
-            && has_skill_hint
-            && !response.trim().starts_with("SKILL:")
-            && response.trim().len() > 200
-        {
-            warn!(
-                "LLM returned analysis text instead of tool_call (skill_hint present). Retrying \
-                 with forced tool prompt."
-            );
-            let retry_messages = vec![
-                communication::Message::new(
-                    uuid::Uuid::new_v4(),
-                    communication::PlatformType::Custom,
-                    "You are a function-calling assistant. When tools are available, you MUST \
-                     call one. FORBIDDEN: Analysis, reasoning, explanations, describing what you \
-                     are doing, asking the user for missing information. MUST: Directly call the \
-                     most appropriate tool with the parameters you know. If a parameter is \
-                     missing, leave it out or use a reasonable default. The tool will handle \
-                     validation and tell us what's missing."
-                        .to_string(),
-                ),
-                communication::Message::new(
-                    uuid::Uuid::new_v4(),
-                    communication::PlatformType::Custom,
-                    format!("User: {}", input_text),
-                ),
-            ];
-            match llm.call_llm(retry_messages, Some(extra_params)).await {
-                Ok(retry_resp) if retry_resp.trim().starts_with("SKILL:") => {
-                    info!("Retry succeeded: LLM returned tool_call");
-                    response = retry_resp;
-                }
-                Ok(_retry_resp) => {
-                    warn!("Retry also failed to produce tool_call. Keeping original response.");
-                }
-                Err(e) => {
-                    warn!("Retry LLM call failed: {}. Keeping original response.", e);
-                }
-            }
         }
 
         // 🆕 FIX: Clean up thinking process BEFORE parsing skill triggers so that
@@ -3857,7 +5861,15 @@ impl Agent {
                             Ok(map) => {
                                 let string_map: std::collections::HashMap<String, String> = map
                                     .into_iter()
-                                    .map(|(k, v)| (k, v.to_string().trim_matches('"').to_string()))
+                                    .map(|(k, v)| {
+                                        let value = match v {
+                                            serde_json::Value::String(s) => s,
+                                            serde_json::Value::Bool(b) => b.to_string(),
+                                            serde_json::Value::Number(n) => n.to_string(),
+                                            other => other.to_string(),
+                                        };
+                                        (k, value)
+                                    })
                                     .collect();
                                 Some(string_map)
                             }
@@ -3939,6 +5951,22 @@ impl Agent {
                     "LLM requested skill execution: {} (params: {:?})",
                     skill_id, skill_params
                 );
+                if Self::is_builtin_workspace_tool(skill_id) {
+                    match self
+                        .execute_builtin_workspace_tool(
+                            skill_id,
+                            skill_params.as_ref(),
+                            &input_text,
+                        )
+                        .await
+                    {
+                        Ok(output) => return Ok((output, vec![])),
+                        Err(e) => {
+                            warn!("Built-in workspace tool '{}' failed: {}", skill_id, e);
+                            return Ok((format!("工具 '{}' 执行失败: {}", skill_id, e), vec![]));
+                        }
+                    }
+                }
                 if let Some(ref registry) = self.skill_registry {
                     let mut resolved_skill = registry.get(skill_id).await;
                     // 🆕 FIX: When using native function calling, the LLM sees normalized names
@@ -4013,15 +6041,25 @@ impl Agent {
                                     || err_str.contains("environment variable")
                                     || err_str.contains("not set");
                                 if is_dependency_failure {
-                                    warn!("Skill '{}' disabled due to missing dependency: {}", resolved_id, e);
+                                    warn!(
+                                        "Skill '{}' disabled due to missing dependency: {}",
+                                        resolved_id, e
+                                    );
                                     let _ = registry.disable(&resolved_id).await;
                                 }
-                                warn!("Skill execution for '{}' failed: {}. Falling back to direct answer.", resolved_id, e);
+                                warn!(
+                                    "Skill execution for '{}' failed: {}. Falling back to direct \
+                                     answer.",
+                                    resolved_id, e
+                                );
                                 return self.handle_direct_answer(task).await;
                             }
                         }
                     } else {
-                        warn!("LLM requested unknown skill: '{}'. Falling back to direct answer.", skill_id);
+                        warn!(
+                            "LLM requested unknown skill: '{}'. Falling back to direct answer.",
+                            skill_id
+                        );
                         return self.handle_direct_answer(task).await;
                     }
                 }
@@ -4355,7 +6393,7 @@ impl Agent {
         // 🆕 FIX (Plan C): Store pending approval for multi-step user confirmation
         if !self.skip_approval.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(ref gate) = self.approval_gate {
-                let env = std::collections::HashMap::new(); // Could be enriched with env vars
+                let env = Self::approval_env();
                 let params_json = parameters
                     .as_ref()
                     .map(|p| {
@@ -4544,13 +6582,17 @@ impl Agent {
                                 skill_id, reason
                             );
                             return Ok(skills::executor::SkillExecutionResult {
-                                task_id: skill_id,
+                                task_id: skill_id.clone(),
                                 success: false,
                                 output: format!(
-                                    "无法从您的描述中提取操作参数。{} \
-                                     请提供更具体的信息，例如：品种（BTC）、方向（买入/卖出）、\
-                                     金额。",
-                                    reason
+                                    "MCP parameter extraction was unclear.\nSkill: {}\nTool: \
+                                     {}\nOriginal user request: {}\nReason: {}\n\nThis may mean \
+                                     the selected tool is wrong for the user's intent, or the \
+                                     user request lacks required fields. Retry with corrected \
+                                     arguments if they can be inferred, choose a better matching \
+                                     skill/tool if available, or ask one concise clarification \
+                                     question.",
+                                    skill_id, tool_name, input, reason
                                 ),
                                 structured_output: None,
                                 execution_time_ms: start_time.elapsed().as_millis() as u64,
@@ -4559,12 +6601,15 @@ impl Agent {
                         Err(e) => {
                             warn!("MCP parameter extraction failed for '{}': {}", skill_id, e);
                             return Ok(skills::executor::SkillExecutionResult {
-                                task_id: skill_id,
+                                task_id: skill_id.clone(),
                                 success: false,
                                 output: format!(
-                                    "参数提取失败: {}。请尝试用更明确的格式描述，例如：'买入 BTC \
-                                     100 美元'。",
-                                    e
+                                    "MCP parameter extraction failed.\nSkill: {}\nTool: \
+                                     {}\nOriginal user request: {}\nError: {}\n\nTreat this as a \
+                                     recoverable observation. Retry with corrected arguments, \
+                                     select a more appropriate skill/tool, or ask the user for \
+                                     the single missing detail needed.",
+                                    skill_id, tool_name, input, e
                                 ),
                                 structured_output: None,
                                 execution_time_ms: start_time.elapsed().as_millis() as u64,
@@ -4584,9 +6629,18 @@ impl Agent {
                     crate::mcp::skill_bridge::validate_tool_arguments(schema, &final_params)
                 {
                     return Ok(skills::executor::SkillExecutionResult {
-                        task_id: skill_id,
+                        task_id: skill_id.clone(),
                         success: false,
-                        output: format!("参数验证失败: {}。请检查您提供的参数是否符合要求。", e),
+                        output: format!(
+                            "MCP parameter validation failed.\nSkill: {}\nTool: {}\nArguments: \
+                             {}\nValidation error: {}\n\nTreat this as a recoverable observation. \
+                             Retry with corrected arguments, choose a better matching skill/tool, \
+                             or ask one concise clarification question.",
+                            skill_id,
+                            tool_name,
+                            serde_json::Value::Object(final_params.clone()),
+                            e
+                        ),
                         structured_output: None,
                         execution_time_ms: start_time.elapsed().as_millis() as u64,
                     });
@@ -4595,10 +6649,11 @@ impl Agent {
 
             // ===== STAGE 2: Confirmation & Execution =====
             let is_high_risk = Self::is_high_risk_mcp_skill(&skill_id);
-            // 🆕 FIX: Skip approval check if skip_approval flag is set (e.g., Plan C confirmed)
+            // 🆕 FIX: Skip approval check if skip_approval flag is set (e.g., Plan C
+            // confirmed)
             if is_high_risk && !self.skip_approval.load(std::sync::atomic::Ordering::SeqCst) {
                 let preview = Self::generate_action_preview(&skill_id, &tool_name, &final_params);
-                let env = std::collections::HashMap::new();
+                let env = Self::approval_env();
                 let params_json: serde_json::Value = final_params
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -4633,7 +6688,8 @@ impl Agent {
                             });
                         }
                         _ => {
-                            // Needs confirmation: store pending approval with full params + original input
+                            // Needs confirmation: store pending approval with full params +
+                            // original input
                             let request = gate.build_request(&skill_id, &params_json, input);
                             let req_id = request.request_id.clone();
                             {
@@ -4677,14 +6733,19 @@ impl Agent {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Err(AgentError::Execution(format!(
-                    "MCP tool returned an error: {}",
-                    if error_text.is_empty() {
-                        "unknown error".to_string()
-                    } else {
-                        error_text
-                    }
-                )));
+                let message = if error_text.is_empty() {
+                    "unknown error".to_string()
+                } else {
+                    error_text
+                };
+                let output = format_mcp_call_error(&skill_id, &message);
+                return Ok(skills::executor::SkillExecutionResult {
+                    task_id: skill_id,
+                    success: false,
+                    output,
+                    structured_output: None,
+                    execution_time_ms: start_time.elapsed().as_millis() as u64,
+                });
             } else {
                 result
                     .content
@@ -5188,8 +7249,8 @@ impl Agent {
             task.parameters.contains_key("multi_step") ||          // Explicit multi-step flag
             task.parameters.contains_key("dependencies") ||        // Has dependencies
             task.parameters.contains_key("plan") ||                // Explicit planning request
-            matches!(task.task_type, 
-                TaskType::PlanCreation | 
+            matches!(task.task_type,
+                TaskType::PlanCreation |
                 TaskType::PlanExecution |
                 TaskType::PlanAdaptation
             );
@@ -5220,10 +7281,10 @@ impl Agent {
     }
 
     /// Execute task using planning
-    /// 🆕 UNIFIED REACT: Replaces traditional P2 Planning with LLM self-decision.
-    /// All planning tasks are now delegated to the LLM via either the
-    /// investment-analysis ReAct loop (for crypto tasks) or native tool-calling
-    /// (for general tasks).
+    /// 🆕 UNIFIED REACT: Replaces traditional P2 Planning with LLM
+    /// self-decision. All planning tasks are now delegated to the LLM via
+    /// either the investment-analysis ReAct loop (for crypto tasks) or
+    /// native tool-calling (for general tasks).
     pub async fn execute_with_planning(
         &self,
         task: Task,
@@ -5244,8 +7305,18 @@ impl Agent {
 
         let lower = message_text.to_lowercase();
         let has_crypto = [
-            "btc", "bitcoin", "比特币", "eth", "ethereum", "以太坊",
-            "sol", "xrp", "doge", "加密货币", "crypto", "数字货币",
+            "btc",
+            "bitcoin",
+            "比特币",
+            "eth",
+            "ethereum",
+            "以太坊",
+            "sol",
+            "xrp",
+            "doge",
+            "加密货币",
+            "crypto",
+            "数字货币",
         ]
         .iter()
         .any(|s| lower.contains(s));
@@ -5275,7 +7346,8 @@ impl Agent {
         // 🆕 FIX: Add _skip_planning marker to prevent recursive routing back to
         // execute_with_planning via handle_llm_task_internal's is_complex check.
         let mut task = task;
-        task.parameters.insert("_skip_planning".to_string(), "true".to_string());
+        task.parameters
+            .insert("_skip_planning".to_string(), "true".to_string());
         let intent = crate::skill_matching::IntentAnalysisV2 {
             direct_answer: false,
             needs_skill: true,
@@ -6902,16 +8974,214 @@ pub enum TaskComplexity {
 // ============================================================================
 
 fn format_known_skill_output(skill_id: &str, raw_output: &str) -> Option<String> {
+    if let Some(error) = format_structured_mcp_error(skill_id, raw_output) {
+        return Some(error);
+    }
+
     match skill_id {
+        "mcp:alpaca/get_all_positions" | "mcp:alpaca/get_open_position" => {
+            format_alpaca_positions(raw_output)
+        }
         "mcp:alpaca/get_crypto_latest_trade" => format_crypto_latest_trade(raw_output),
-        "mcp:alpaca/get_crypto_snapshot"
-        | "mcp:alpaca/get_crypto_quote"
-        | "mcp:alpaca/get_crypto_bars" => format_crypto_snapshot(raw_output),
+        "mcp:alpaca/get_crypto_latest_quote" | "mcp:alpaca/get_crypto_quotes" => {
+            format_crypto_quote(raw_output)
+        }
+        "mcp:alpaca/get_crypto_latest_orderbook" => format_crypto_orderbook(raw_output),
+        "mcp:alpaca/get_crypto_snapshot" | "mcp:alpaca/get_crypto_bars" => {
+            format_crypto_snapshot(raw_output)
+        }
         "mcp:alpaca/get_stock_snapshot"
         | "mcp:alpaca/get_stock_quote"
         | "mcp:alpaca/get_stock_bars" => format_crypto_snapshot(raw_output),
         _ => None,
     }
+}
+
+fn format_structured_mcp_error(skill_id: &str, raw_output: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_output).ok()?;
+    if v.get("isError").and_then(|v| v.as_bool()).unwrap_or(false)
+        || v.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+    {
+        let message = v
+            .get("content")
+            .and_then(|content| content.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| {
+                v.get("error")
+                    .and_then(|error| error.get("message").or(Some(error)))
+                    .and_then(|message| message.as_str())
+                    .map(|message| message.to_string())
+            })
+            .unwrap_or_else(|| raw_output.to_string());
+        return Some(format_mcp_call_error(skill_id, &message));
+    }
+
+    if let Some(error) = v.get("error") {
+        let message = error
+            .get("message")
+            .and_then(|message| message.as_str())
+            .unwrap_or_else(|| error.as_str().unwrap_or("unknown error"));
+        return Some(format_mcp_call_error(skill_id, message));
+    }
+
+    None
+}
+
+fn format_mcp_call_error(skill_id: &str, message: &str) -> String {
+    let clean = message.trim();
+    if skill_id.starts_with("mcp:alpaca/") {
+        if clean.contains("ConnectError") || clean.contains("connection attempts failed") {
+            return "Alpaca MCP 调用失败：已找到 Alpaca 凭证和工具，但当前运行环境无法连接 Alpaca \
+                    API。请确认 BeeBotOS 进程所在环境允许访问 Alpaca \
+                    域名，或检查网络/代理配置后重试。"
+                .to_string();
+        }
+        return format!(
+            "Alpaca MCP 调用失败：{}",
+            if clean.is_empty() {
+                "unknown error"
+            } else {
+                clean
+            }
+        );
+    }
+
+    format!(
+        "MCP tool 调用失败：{}",
+        if clean.is_empty() {
+            "unknown error"
+        } else {
+            clean
+        }
+    )
+}
+
+fn format_alpaca_positions(raw_output: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_output).ok()?;
+    let positions = if let Some(arr) = v.as_array() {
+        arr
+    } else if let Some(arr) = v.get("positions").and_then(|p| p.as_array()) {
+        arr
+    } else if let Some(arr) = v.get("result").and_then(|p| p.as_array()) {
+        arr
+    } else if v.is_object() {
+        return is_alpaca_position(&v).then(|| format_single_position(&v));
+    } else {
+        return None;
+    };
+
+    if positions.is_empty() {
+        return Some("当前 Alpaca 账户没有持仓。".to_string());
+    }
+
+    let mut lines = vec!["📌 Alpaca 当前持仓".to_string()];
+    for position in positions {
+        if !is_alpaca_position(position) {
+            continue;
+        }
+        let symbol = position
+            .get("symbol")
+            .and_then(|s| s.as_str())
+            .unwrap_or("UNKNOWN");
+        let qty = json_text(position, &["qty", "quantity"]).unwrap_or_else(|| "-".to_string());
+        let side = json_text(position, &["side"]).unwrap_or_default();
+        let market_value = json_text(position, &["market_value", "marketValue"]);
+        let avg_entry = json_text(position, &["avg_entry_price", "avgEntryPrice"]);
+        let current = json_text(position, &["current_price", "currentPrice"]);
+        let unrealized = json_text(position, &["unrealized_pl", "unrealizedPl"]);
+        let unrealized_pct = json_text(position, &["unrealized_plpc", "unrealizedPlpc"]);
+
+        lines.push(format!(
+            "\n【{}】数量: {}{}",
+            symbol,
+            qty,
+            if side.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", side)
+            }
+        ));
+        if let Some(value) = market_value {
+            lines.push(format!("  市值: {} USD", value));
+        }
+        if let Some(value) = avg_entry {
+            lines.push(format!("  成本均价: {} USD", value));
+        }
+        if let Some(value) = current {
+            lines.push(format!("  当前价格: {} USD", value));
+        }
+        if let Some(value) = unrealized {
+            lines.push(format!("  未实现盈亏: {} USD", value));
+        }
+        if let Some(value) = unrealized_pct {
+            if let Ok(n) = value.parse::<f64>() {
+                lines.push(format!("  未实现盈亏率: {:+.2}%", n * 100.0));
+            } else {
+                lines.push(format!("  未实现盈亏率: {}", value));
+            }
+        }
+    }
+    if lines.len() == 1 {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn format_single_position(position: &serde_json::Value) -> String {
+    let symbol = position
+        .get("symbol")
+        .and_then(|s| s.as_str())
+        .unwrap_or("UNKNOWN");
+    let qty = json_text(position, &["qty", "quantity"]).unwrap_or_else(|| "-".to_string());
+    let mut lines = vec![format!("📌 Alpaca 持仓：{} 数量 {}", symbol, qty)];
+    for (label, keys) in [
+        ("市值", ["market_value", "marketValue"]),
+        ("成本均价", ["avg_entry_price", "avgEntryPrice"]),
+        ("当前价格", ["current_price", "currentPrice"]),
+        ("未实现盈亏", ["unrealized_pl", "unrealizedPl"]),
+    ] {
+        if let Some(value) = json_text(position, &keys) {
+            lines.push(format!("{}: {} USD", label, value));
+        }
+    }
+    lines.join("\n")
+}
+
+fn is_alpaca_position(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && value.get("symbol").and_then(|s| s.as_str()).is_some()
+        && (value.get("qty").is_some()
+            || value.get("quantity").is_some()
+            || value.get("market_value").is_some()
+            || value.get("marketValue").is_some()
+            || value.get("asset_class").is_some())
+}
+
+fn json_text(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(v) = value.get(key) {
+            if let Some(s) = v.as_str() {
+                return Some(s.to_string());
+            }
+            if let Some(n) = v.as_f64() {
+                return Some(
+                    format!("{:.6}", n)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string(),
+                );
+            }
+        }
+    }
+    None
 }
 
 fn format_crypto_latest_trade(raw_output: &str) -> Option<String> {
@@ -6949,6 +9219,89 @@ fn format_crypto_latest_trade(raw_output: &str) -> Option<String> {
         return None;
     }
     Some(lines.join("\n"))
+}
+
+fn format_crypto_quote(raw_output: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_output).ok()?;
+    let quotes = v
+        .get("quotes")
+        .and_then(|s| s.as_object())
+        .or_else(|| v.as_object())?;
+    let mut lines = vec!["📊 最新报价".to_string()];
+    let mut any_data = false;
+
+    for (symbol, data) in quotes {
+        if symbol == "quotes" {
+            continue;
+        }
+        let bid = data
+            .get("bp")
+            .or_else(|| data.get("bidPrice"))
+            .or_else(|| data.get("bid"))
+            .and_then(|v| v.as_f64());
+        let ask = data
+            .get("ap")
+            .or_else(|| data.get("askPrice"))
+            .or_else(|| data.get("ask"))
+            .and_then(|v| v.as_f64());
+        if let (Some(bid), Some(ask)) = (bid, ask) {
+            any_data = true;
+            lines.push(format!("\n【{}】", symbol));
+            lines.push(format!("  买一 / 卖一: {:.2} / {:.2} USD", bid, ask));
+            lines.push(format!("  中间价: {:.2} USD", (bid + ask) / 2.0));
+        }
+        if let Some(t) = data.get("t").and_then(|t| t.as_str()) {
+            lines.push(format!("  时间: {}", t));
+        }
+    }
+
+    any_data.then(|| lines.join("\n"))
+}
+
+fn format_crypto_orderbook(raw_output: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_output).ok()?;
+    let book = v
+        .get("orderbook")
+        .or_else(|| v.get("orderBook"))
+        .unwrap_or(&v);
+    let symbol = v
+        .get("symbol")
+        .and_then(|s| s.as_str())
+        .or_else(|| book.get("symbol").and_then(|s| s.as_str()))
+        .unwrap_or("BTC/USD");
+    let bids = book.get("bids").and_then(|b| b.as_array())?;
+    let asks = book.get("asks").and_then(|a| a.as_array())?;
+    let best_bid = bids.first().and_then(orderbook_level);
+    let best_ask = asks.first().and_then(orderbook_level);
+
+    let mut lines = vec![format!("📚 {} 订单簿", symbol)];
+    if let Some((price, size)) = best_bid {
+        lines.push(format!("买一: {:.2} USD，数量 {:.6}", price, size));
+    }
+    if let Some((price, size)) = best_ask {
+        lines.push(format!("卖一: {:.2} USD，数量 {:.6}", price, size));
+    }
+    if let (Some((bid, _)), Some((ask, _))) = (best_bid, best_ask) {
+        lines.push(format!("中间价: {:.2} USD", (bid + ask) / 2.0));
+        lines.push(format!("价差: {:.2} USD", ask - bid));
+    }
+    if lines.len() == 1 {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn orderbook_level(value: &serde_json::Value) -> Option<(f64, f64)> {
+    let price = value
+        .get("p")
+        .or_else(|| value.get("price"))
+        .and_then(|v| v.as_f64())?;
+    let size = value
+        .get("s")
+        .or_else(|| value.get("size"))
+        .and_then(|v| v.as_f64())?;
+    Some((price, size))
 }
 
 fn format_crypto_snapshot(raw_output: &str) -> Option<String> {
@@ -7116,6 +9469,156 @@ mod planning_integration_tests {
         Agent::new(AgentConfig::default())
             .with_planning_engine(Arc::new(PlanningEngine::new()))
             .with_plan_executor(Arc::new(PlanExecutor::new()))
+    }
+
+    fn test_loaded_skill(id: &str) -> LoadedSkill {
+        LoadedSkill {
+            id: id.to_string(),
+            name: "Test Skill".to_string(),
+            version: Version::new(1, 0, 0),
+            wasm_path: PathBuf::new(),
+            source_path: PathBuf::new(),
+            manifest: SkillManifest {
+                id: id.to_string(),
+                name: "Test Skill".to_string(),
+                version: Version::new(1, 0, 0),
+                description: "A test skill for context activation".to_string(),
+                author: "BeeBotOS".to_string(),
+                capabilities: vec!["testing".to_string()],
+                permissions: vec![],
+                entry_point: String::new(),
+                license: String::new(),
+                functions: vec![],
+                prompt_template: "Use this skill context for testing.".to_string(),
+                examples: String::new(),
+                when_to_use: String::new(),
+                when_not_to_use: None,
+                activation_examples: vec![],
+                activation_negative_examples: vec![],
+                dependencies: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn test_alpaca_position_formatter_handles_result_wrapper() {
+        let raw = r#"{"result":[{"symbol":"BTCUSD","asset_class":"crypto","qty":"0.001217063","side":"long","market_value":"99.03311","avg_entry_price":"80349","current_price":"81370.57","unrealized_pl":"1.243315","unrealized_plpc":"0.01271"}]}"#;
+        let formatted = format_alpaca_positions(raw).expect("formatted position");
+        assert!(formatted.contains("Alpaca 当前持仓"));
+        assert!(formatted.contains("BTCUSD"));
+        assert!(formatted.contains("数量: 0.001217063"));
+        assert!(!formatted.contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn test_alpaca_error_formatter_does_not_render_unknown_position() {
+        let raw = r#"{"error":{"code":-32000,"message":"Error calling tool 'get_crypto_latest_quote': Request error (ConnectError): All connection attempts failed"}}"#;
+        let formatted = format_known_skill_output("mcp:alpaca/get_all_positions", raw)
+            .expect("formatted error");
+        assert!(formatted.contains("Alpaca MCP 调用失败"));
+        assert!(formatted.contains("无法连接 Alpaca API"));
+        assert!(!formatted.contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn test_react_web_url_policy_blocks_private_targets() {
+        assert!(Agent::validate_public_web_url("file:///etc/passwd").is_err());
+        assert!(Agent::validate_public_web_url("http://localhost:8080").is_err());
+        assert!(Agent::validate_public_web_url("http://127.0.0.1:8080").is_err());
+        assert!(Agent::validate_public_web_url("http://10.0.0.1").is_err());
+        assert!(Agent::validate_public_web_url("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn test_react_controlled_tools_are_exposed_only_when_enabled() {
+        std::env::remove_var("BEEBOTOS_ENABLE_CONTROLLED_WORKSPACE_TOOLS");
+        let agent = create_test_agent();
+        let disabled_tools: std::collections::HashSet<String> = agent
+            .builtin_react_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!disabled_tools.contains("write_file"));
+        assert!(!disabled_tools.contains("edit_file"));
+        assert!(!disabled_tools.contains("exec"));
+
+        std::env::set_var("BEEBOTOS_ENABLE_CONTROLLED_WORKSPACE_TOOLS", "true");
+        let enabled_tools: std::collections::HashSet<String> = agent
+            .builtin_react_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(enabled_tools.contains("write_file"));
+        assert!(enabled_tools.contains("edit_file"));
+        assert!(enabled_tools.contains("exec"));
+        std::env::remove_var("BEEBOTOS_ENABLE_CONTROLLED_WORKSPACE_TOOLS");
+    }
+
+    #[test]
+    fn test_react_duckduckgo_result_parser() {
+        let html = r#"
+            <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">Example &amp; Result</a>
+        "#;
+        let results = Agent::parse_duckduckgo_results(html, 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "Example & Result");
+        assert_eq!(results[0].1, "https://example.com/a");
+    }
+
+    #[test]
+    fn test_react_workspace_glob_and_grep() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub struct ToolAwareResponse;\n",
+        )
+        .expect("write");
+        std::env::set_var("BEEBOTOS_WORKSPACE", dir.path());
+        let agent = create_test_agent();
+
+        let glob = agent
+            .execute_workspace_glob("**/*.rs", ".", 20)
+            .expect("glob");
+        assert!(glob.contains("src/lib.rs"));
+
+        let grep = agent
+            .execute_workspace_grep("ToolAwareResponse", ".", Some("**/*.rs"), true, 20)
+            .expect("grep");
+        assert!(grep.contains("src/lib.rs:1:pub struct ToolAwareResponse;"));
+
+        let escaped = agent.resolve_workspace_path("../outside.txt");
+        assert!(escaped.is_err());
+        std::env::remove_var("BEEBOTOS_WORKSPACE");
+    }
+
+    #[tokio::test]
+    async fn test_react_activate_skill_persists_session_context() {
+        let registry = Arc::new(skills::SkillRegistry::new());
+        registry
+            .register_with_levels(
+                test_loaded_skill("test-skill"),
+                "test",
+                vec!["testing".to_string()],
+                Some("Test Skill: short".to_string()),
+                Some("Test Skill summary".to_string()),
+                Some("Full test skill context".to_string()),
+            )
+            .await;
+        let agent = create_test_agent().with_skill_registry(registry);
+
+        let result = agent
+            .activate_skill_context("session-1", "test-skill")
+            .await
+            .expect("activate");
+        assert!(result.contains("Activated skill"));
+
+        let active = agent
+            .active_skill_context_for_session("session-1")
+            .await
+            .expect("active context");
+        assert!(active.contains("Full test skill context"));
+        assert!(active.contains("`test-skill`"));
     }
 
     // ============================================================================

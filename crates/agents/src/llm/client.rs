@@ -476,10 +476,20 @@ impl LLMClient {
                         {
                             match handler.execute(&tc.function.arguments).await {
                                 Ok(r) => r,
-                                Err(e) => format!("Error: {}", e),
+                                Err(e) => crate::react_trace::format_tool_error(
+                                    &tc.function.name,
+                                    e,
+                                ),
                             }
                         } else {
-                            format!("Error: Tool '{}' not found", tc.function.name)
+                            let available = tool_handlers
+                                .iter()
+                                .map(|h| h.definition().function.name)
+                                .collect::<Vec<_>>();
+                            crate::react_trace::format_unknown_tool_error(
+                                &tc.function.name,
+                                &available,
+                            )
                         };
 
                         messages.push(Message {

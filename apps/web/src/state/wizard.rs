@@ -213,6 +213,10 @@ impl WizardState {
         ));
         s.push_str(&format!("max_tokens = {}\n", self.models.max_tokens));
         s.push_str(&format!(
+            "react_max_tool_rounds = {}\n",
+            self.models.react_max_tool_rounds
+        ));
+        s.push_str(&format!(
             "request_timeout = {}\n\n",
             self.models.request_timeout
         ));
@@ -645,6 +649,7 @@ impl WizardState {
                     fallback_chain: vec!["kimi".to_string()],
                     cost_optimization: false,
                     max_tokens: 4096,
+                    react_max_tool_rounds: 20,
                     request_timeout: 60,
                     system_prompt: "You are a helpful assistant.".to_string(),
                     providers: vec![ProviderDraft {
@@ -809,6 +814,7 @@ pub struct ModelsConfigDraft {
     pub fallback_chain: Vec<String>,
     pub cost_optimization: bool,
     pub max_tokens: u32,
+    pub react_max_tool_rounds: u32,
     pub system_prompt: String,
     pub request_timeout: u64,
     pub providers: Vec<ProviderDraft>,
