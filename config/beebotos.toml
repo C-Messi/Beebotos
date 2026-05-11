@@ -144,18 +144,18 @@ mutual_tls = false
 #   ALPACA_API_KEY=...
 #   ALPACA_SECRET_KEY=...
 #   ALPACA_PAPER_TRADE=true
-[[mcp.servers]]
-name = "alpaca"
-transport = "stdio"
-command = "/home/huangrui/alpaca-mcp-server/.venv/bin/python"
-args = ["/home/huangrui/alpaca-mcp-server/scripts/beebotos_mcp_adapter.py"]
-working_dir = "/home/huangrui/alpaca-mcp-server"
-
-[mcp.servers.env]
-ALPACA_API_KEY = "${ALPACA_API_KEY}"
-ALPACA_SECRET_KEY = "${ALPACA_SECRET_KEY}"
-ALPACA_PAPER_TRADE = "${ALPACA_PAPER_TRADE}"
-ALPACA_TOOLSETS = "${ALPACA_TOOLSETS}"
+# [[mcp.servers]]
+# name = "alpaca"
+# transport = "stdio"
+# command = "/home/huangrui/alpaca-mcp-server/.venv/bin/python"
+# args = ["/home/huangrui/alpaca-mcp-server/scripts/beebotos_mcp_adapter.py"]
+# working_dir = "/home/huangrui/alpaca-mcp-server"
+#
+# [mcp.servers.env]
+# ALPACA_API_KEY = "${ALPACA_API_KEY}"
+# ALPACA_SECRET_KEY = "${ALPACA_SECRET_KEY}"
+# ALPACA_PAPER_TRADE = "${ALPACA_PAPER_TRADE}"
+# ALPACA_TOOLSETS = "${ALPACA_TOOLSETS}"
 
 [mcp]
 auto_init = true
@@ -165,4 +165,6 @@ retry_count = 3
 enforce_tls = true
 # Security: allowed commands for stdio transport (empty = allow all)
 # Examples: ["npx", "python", "/usr/local/bin/mcp-server"]
-allowed_commands = ["/home/huangrui/alpaca-mcp-server/.venv/bin/python"]
+# Alpaca MCP is temporarily disabled; keep a non-empty deny placeholder so
+# stdio MCP command execution is not opened up while no servers are configured.
+allowed_commands = ["__beebotos_mcp_disabled__"]

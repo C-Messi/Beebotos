@@ -109,6 +109,27 @@ async fn test_skill_discovery_finds_legacy_flat_md() {
 }
 
 #[tokio::test]
+async fn test_skill_discovery_finds_binance_default_skill() {
+    let mut discovery = SkillDiscovery::new();
+    discovery.add_path(project_root().join("skills"));
+
+    let metas = discovery.scan().await;
+
+    let binance = metas.iter().find(|m| m.id == "binance");
+    assert!(
+        binance.is_some(),
+        "Expected to find binance skill. Found: {:?}",
+        metas.iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+
+    let binance = binance.unwrap();
+    assert_eq!(binance.kind, SkillKind::Knowledge);
+    assert_eq!(binance.category, "trading");
+    assert!(binance.tags.iter().any(|tag| tag == "spot"));
+    assert!(binance.tags.iter().any(|tag| tag == "futures"));
+}
+
+#[tokio::test]
 async fn test_process_exec_tool_runs_script() {
     let skill_dir = project_root().join("skills/daily/hello_world");
     let tool = ProcessExecTool::new(vec![skill_dir.clone()]);
